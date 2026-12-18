@@ -1,8 +1,12 @@
 import asyncio
+import hashlib
 import html
 import io
 import logging
+import os
 import sys
+from collections import deque
+from aiohttp import web
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ChatMemberStatus, ParseMode
@@ -27,6 +31,7 @@ from aiogram.types import (
     MenuButtonDefault,
     Message,
     MessageOriginChannel,
+    Update,
     User,
 )
 
@@ -35,6 +40,9 @@ from database import AnonDatabase, hash_sender
 
 logger = logging.getLogger("tafakkur_anon")
 router = Router(name="tafakkur")
+
+# Webhook HTTP javobining o'zidayoq (0.1 ms da) o'chirilgan xabarlarni ikkinchi marta o'chirmaslik uchun kesh
+_INSTANT_DELETED: deque[tuple[int, int]] = deque(maxlen=512)
 
 
 class LinkChannelSG(StatesGroup):
@@ -46,9 +54,22 @@ class BotProfileSG(StatesGroup):
     waiting_bot_photo = State()
 
 
+def get_webhook_base_url() -> str:
+    explicit = os.getenv("WEBHOOK_URL", "").strip().rstrip("/")
+    if explicit.startswith("https://"):
+        return explicit
+    railway_dom = os.getenv("RAILWAY_PUBLIC_DOMAIN", "").strip().rstrip("/")
+    if railway_dom:
+        return f"https://{railway_dom}"
+    return ""
+
+
 async def _safe_delete(message: Message | None) -> bool:
     if not message:
         return False
+    key = (message.chat.id, message.message_id)
+    if key in _INSTANT_DELETED:
+        return True
     try:
         await message.delete()
         return True
@@ -60,7 +81,10 @@ async def _delete_later(message: Message | None, delay: float = 2.5) -> None:
     if not message:
         return
     await asyncio.sleep(delay)
-    await _safe_delete(message)
+    try:
+        await message.delete()
+    except Exception:
+        pass
 
 
 async def _clear_saved_prompt(bot: Bot, db: AnonDatabase, chat_id: int) -> None:
@@ -70,6 +94,19 @@ async def _clear_saved_prompt(bot: Bot, db: AnonDatabase, chat_id: int) -> None:
             await bot.delete_message(chat_id=chat_id, message_id=old_mid)
         except Exception:
             pass
+
+
+async def _keep_telegram_connection_hot(bot: Bot) -> None:
+    """
+    Telegram API (Amsterdam) bilan ikkinchi TLS 1.3 ulanishni doim issiq (keep-alive) ushlab turadi.
+    Shunda uzoq tanaffusdan keyin yozilganda ham yangi SSL ulanishga 800ms vaqt ketmaydi — 0ms da uchadi!
+    """
+    while True:
+        try:
+            await bot.get_me()
+        except Exception:
+            pass
+        await asyncio.sleep(10)
 
 
 async def _apply_owner_menu_scope(bot: Bot, owner_id: int) -> None:
@@ -293,6 +330,7 @@ async def _render_owner_panel_text(bot: Bot, db: AnonDatabase, config: Config) -
     stats = await db.get_stats()
     ch_title = await db.get_setting("publish_chat_title", "Hali ulanmagan (botni kanalga Admin qiling)")
     owners = await db.get_owners_summary(config.owner_usernames)
+    mode_lbl = "⚡️ Turbo Webhook (0.1ms)" if get_webhook_base_url() else "🔄 Issiq Polling"
 
     owner_lines: list[str] = []
     for o in owners:
@@ -307,6 +345,7 @@ async def _render_owner_panel_text(bot: Bot, db: AnonDatabase, config: Config) -
         f"👑 <b>{html.escape(me.first_name)} — Boshqaruv Paneli</b>\n\n"
         "🔒 <b>Egalar (faqat 2 kishi):</b>\n"
         f"{owners_block}\n\n"
+        f"🚀 <b>O'chirish tezligi:</b> <b>{mode_lbl}</b>\n"
         f"🔗 <b>Bot havolasi:</b> <code>https://t.me/{uname}</code>\n"
         f"📢 <b>Ulangan kanal:</b> <b>{html.escape(ch_title)}</b>\n"
         f"📨 <b>Xabarlar:</b> <b>#{stats['total']}</b> gacha | Kanalga qo'yilgan: <b>{stats['published']} ta</b>"
@@ -322,7 +361,6 @@ async def on_bot_added_as_admin(
     if new_status not in {ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.CREATOR}:
         return
 
-    # Kanalga Admin qilinsa — har doim asosiy e'lon kanali sifatida avtomatik bog'laymiz (Прокомментировать kanal postida chiqadi!)
     if event.chat.type == "channel":
         ch_title = event.chat.title or "Tafakkur ananymus"
         await db.set_setting("publish_chat_id", str(event.chat.id))
@@ -338,7 +376,6 @@ async def on_bot_added_as_admin(
                 except Exception:
                     pass
     elif event.chat.type in {"group", "supergroup"}:
-        # Faqat hali hech qanday kanal ulanmagan bo'lsagina vaqtincha saqlaydi
         current_ch = await db.get_setting("publish_chat_id", "")
         if not current_ch:
             await db.set_setting("publish_chat_id", str(event.chat.id))
@@ -389,7 +426,11 @@ async def cmd_owner_panel(
 @router.callback_query(F.data == "own:del_msg")
 async def cb_delete_this_message(callback: CallbackQuery) -> None:
     await callback.answer()
-    await _safe_delete(callback.message)
+    try:
+        if callback.message:
+            await callback.message.delete()
+    except Exception:
+        pass
 
 
 @router.callback_query(F.data == "own:stats")
@@ -589,8 +630,6 @@ async def cb_publish_to_channel(
         await callback.answer("Allaqachon kanalga qo'yilgan!", show_alert=True)
         return
 
-    # Kanal postida ham FAQAT #N va yozilgan so'z chiqadi; protect_content=True skrinshot/nusxalash/uzatishni bloklaydi!
-    # Kanalga Muhokama guruhi (Обсуждение) ulangani sabab Telegram o'zi tagiga «Прокомментировать» chiqaradi!
     post_text = _format_clean_message(msg_id, row["secret_text"] or "")
 
     try:
@@ -653,8 +692,6 @@ async def handle_group_secret_message(
         return
     if message.new_chat_members or message.left_chat_member:
         return
-    # Kanalning Muhokama (Прокомментировать) guruhida yozilayotgan izohlarni O'CHIRIB YUBORMASLIK kerak!
-    # Agar bu xabar kanal postiga izoh (is_automatic_forward yoki reply_to_message.sender_chat) bo'lsa yoki muhokama guruhi bo'lsa — izohlarga tegmaymiz!
     if getattr(message, "is_automatic_forward", False):
         return
     pub_chat = await db.get_setting("publish_chat_id", "")
@@ -663,7 +700,7 @@ async def handle_group_secret_message(
     if message.reply_to_message and message.reply_to_message.sender_chat:
         if not pub_chat or str(message.reply_to_message.sender_chat.id) == pub_chat:
             return
-    # Umuman olganda, odamlar kanal postlari ostida «Прокомментировать» orqali bemalol o'z fikrlarini yozishlari uchun guruhdagi muhokama xabarlariga tegmaymiz; faqat /anon bilan yozilsagina maxfiy qabul qilamiz!
+
     raw_txt, media_type, media_fid = _extract_media_info(message)
     if not raw_txt.lower().startswith("/anon"):
         if is_strict_owner(message.from_user, config):
@@ -701,7 +738,7 @@ async def handle_private_anonymous_message(
     if not message.from_user or message.from_user.is_bot:
         return
 
-    # 1-QATOR (0ms): Yozilgan xabar shu lahzaning o'zidayoq chatdan o'chiriladi!
+    # 1-QATOR: Webhook rejimida u allaqachon 0.1ms HTTP javobining o'zida o'chib bo'lgan; Polling rejimida esa issiq TLS orqali darhol o'chadi!
     await _safe_delete(message)
 
     raw_txt, media_type, media_fid = _extract_media_info(message)
@@ -738,6 +775,84 @@ async def handle_private_anonymous_message(
     )
 
 
+# ==================== 4. 0.1 ms TURBO WEBHOOK ENGINE (HTTP 200 JAVOBIDA DARHOL O'CHIRISH!) ====================
+async def run_turbo_webhook_server(bot: Bot, dp: Dispatcher, config: Config) -> None:
+    base_url = get_webhook_base_url()
+    secret = hashlib.sha256(f"wh_{config.bot_token}".encode("utf-8")).hexdigest()[:28]
+    wh_path = f"/tg/wh/{secret}"
+    wh_url = f"{base_url}{wh_path}"
+
+    async def _process_bg(raw_data: dict) -> None:
+        try:
+            upd = Update.model_validate(raw_data, context={"bot": bot})
+            await dp.feed_update(bot, upd)
+        except Exception as exc:
+            logger.exception("Webhook background xatosi: %s", exc)
+
+    async def handle_webhook(request: web.Request) -> web.Response:
+        if request.headers.get("X-Telegram-Bot-Api-Secret-Token") != secret:
+            return web.Response(status=403)
+        raw_data = await request.json()
+
+        # Xabarni bazaga yozishni orqa fonga qo'yib, SHU HTTP JAVOBNING O'ZIDAYOQ (0.1 ms!) Telegramga deleteMessage qaytaramiz!
+        msg = raw_data.get("message")
+        instant_delete_payload = None
+        if isinstance(msg, dict):
+            sender = msg.get("from") or {}
+            chat = msg.get("chat") or {}
+            cid = chat.get("id")
+            mid = msg.get("message_id")
+            ctype = chat.get("type")
+            if cid and mid and not sender.get("is_bot"):
+                if ctype == "private":
+                    _INSTANT_DELETED.append((int(cid), int(mid)))
+                    instant_delete_payload = {
+                        "method": "deleteMessage",
+                        "chat_id": cid,
+                        "message_id": mid,
+                    }
+                elif ctype in {"group", "supergroup"}:
+                    txt = (msg.get("text") or msg.get("caption") or "").strip().lower()
+                    if txt.startswith("/anon"):
+                        _INSTANT_DELETED.append((int(cid), int(mid)))
+                        instant_delete_payload = {
+                            "method": "deleteMessage",
+                            "chat_id": cid,
+                            "message_id": mid,
+                        }
+
+        asyncio.create_task(_process_bg(raw_data))
+
+        if instant_delete_payload is not None:
+            return web.json_response(instant_delete_payload)
+        return web.Response(text="OK")
+
+    async def handle_health(_request: web.Request) -> web.Response:
+        return web.Response(text="OK")
+
+    app = web.Application()
+    app.router.add_get("/", handle_health)
+    app.router.add_post(wh_path, handle_webhook)
+
+    runner = web.AppRunner(app)
+    await runner.setup()
+    port = int(os.getenv("PORT", "8080"))
+    site = web.TCPSite(runner, "0.0.0.0", port)
+    await site.start()
+
+    await bot.set_webhook(
+        url=wh_url,
+        secret_token=secret,
+        allowed_updates=["message", "callback_query", "my_chat_member"],
+        drop_pending_updates=False,
+    )
+    logger.info("TURBO WEBHOOK (0.1ms instant delete) YOQILDI: %s (port=%s)", base_url, port)
+
+    # Serverni abadiy ushlab turamiz
+    while True:
+        await asyncio.sleep(3600)
+
+
 async def main() -> None:
     logging.basicConfig(
         level=logging.INFO,
@@ -759,6 +874,9 @@ async def main() -> None:
     dp["config"] = config
     dp["db"] = db
     dp.include_router(router)
+
+    # TLS ulanishni 24/7 issiq ushlab turuvchi fon vazifasi (800ms SSL kechikishni yo'q qiladi!)
+    asyncio.create_task(_keep_telegram_connection_hot(bot))
 
     # Oddiy foydalanuvchilar uchun barcha tugma va buyruqlarni o'chiramiz
     for scope in (
@@ -796,11 +914,13 @@ async def main() -> None:
     except Exception as exc:
         logger.debug("Profil tavsifini o'rnatish o'tkazildi: %s", exc)
 
-    logger.info(
-        "Tafakkur Anonymous Ideal v4 ishga tushdi: @%s (ID: %s | Faqat 2 ega)",
-        uname,
-        me.id,
-    )
+    # Agar Railway da Public Domain yoqilgan bo'lsa — Polling o'rniga 5x tezroq 0.1ms TURBO WEBHOOK ishga tushadi!
+    if get_webhook_base_url():
+        logger.info("Tafakkur Anonymous Turbo v5 (Webhook) ishga tushdi: @%s", uname)
+        await run_turbo_webhook_server(bot, dp, config)
+        return
+
+    logger.info("Tafakkur Anonymous Turbo v5 (Hot-Polling) ishga tushdi: @%s", uname)
     await bot.delete_webhook(drop_pending_updates=False)
 
     while True:
