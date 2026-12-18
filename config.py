@@ -10,10 +10,8 @@ load_dotenv(BASE_DIR / ".env")
 @dataclass
 class Config:
     bot_token: str
-    primary_target_username: str
     owner_usernames: list[str]
     owner_ids: list[int]
-    owner_claim_key: str
     db_path: Path
 
 
@@ -34,7 +32,7 @@ def load_config() -> Config:
         if cleaned and cleaned.lower() not in {u.lower() for u in owner_usernames}:
             owner_usernames.append(cleaned)
     if not owner_usernames:
-        owner_usernames = ["Muso_Mirhamidov"]
+        owner_usernames = ["Muso_Mirhamidov", "Abduqodir12345678"]
 
     raw_ids = os.getenv("OWNER_IDS", os.getenv("OWNER_ID", "8316676735"))
     owner_ids: list[int] = []
@@ -45,15 +43,11 @@ def load_config() -> Config:
             if uid not in owner_ids:
                 owner_ids.append(uid)
 
-    claim_key = os.getenv("OWNER_CLAIM_KEY", "tafakkur_owner_777").strip()
-
     data_dir = BASE_DIR / "data"
     data_dir.mkdir(parents=True, exist_ok=True)
     return Config(
         bot_token=token,
-        primary_target_username=owner_usernames[0],
         owner_usernames=owner_usernames,
         owner_ids=owner_ids,
-        owner_claim_key=claim_key,
         db_path=data_dir / "tafakkur_anon.db",
     )
