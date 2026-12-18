@@ -1,8 +1,10 @@
 import asyncio
+import hashlib
 import html
 import logging
+import os
 import sys
-from typing import Any
+from aiohttp import web
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
@@ -13,16 +15,21 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import (
     BotCommand,
+    BufferedInputFile,
     CallbackQuery,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     InlineQuery,
     InlineQueryResultArticle,
     InputTextMessageContent,
+    MenuButtonCommands,
+    MenuButtonWebApp,
     Message,
     MessageOriginChannel,
     User,
+    WebAppInfo,
 )
+from aiogram.utils.web_app import safe_parse_webapp_init_data
 
 from config import Config, load_config
 from database import AnonDatabase, hash_sender
@@ -41,6 +48,16 @@ class LinkChannelSG(StatesGroup):
 
 class AddOwnerSG(StatesGroup):
     waiting_owner = State()
+
+
+def get_public_webapp_url() -> str:
+    explicit = os.getenv("WEBAPP_URL", "").strip().rstrip("/")
+    if explicit.startswith("https://"):
+        return explicit
+    railway_dom = os.getenv("RAILWAY_PUBLIC_DOMAIN", "").strip().rstrip("/")
+    if railway_dom:
+        return f"https://{railway_dom}"
+    return ""
 
 
 async def _safe_delete(message: Message | None) -> bool:
@@ -69,35 +86,43 @@ async def _clear_saved_prompt(bot: Bot, db: AnonDatabase, chat_id: int) -> None:
             pass
 
 
-def owner_moderation_keyboard(msg_id: int, sender_tag: str, published: bool = False) -> InlineKeyboardMarkup:
+def owner_moderation_keyboard(
+    msg_id: int, sender_tag: str, can_reply: bool = True, published: bool = False
+) -> InlineKeyboardMarkup:
     pub_label = "✅ Kanalga chiqarilgan" if published else "📢 Kanal/Guruhga anonim chiqarish"
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
+    rows: list[list[InlineKeyboardButton]] = []
+    if can_reply:
+        rows.append(
             [
                 InlineKeyboardButton(
                     text="💬 Anonim javob yozish", callback_data=f"rep:{msg_id}"
                 )
-            ],
-            [
-                InlineKeyboardButton(
-                    text=pub_label, callback_data=f"pub:{msg_id}"
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    text=f"🚫 Bloklash (#{sender_tag})",
-                    callback_data=f"blk:{sender_tag}",
-                ),
-                InlineKeyboardButton(
-                    text="🗑 O'chirish",
-                    callback_data="own:del_msg",
-                ),
-            ],
+            ]
+        )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text=pub_label, callback_data=f"pub:{msg_id}"
+            )
         ]
     )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text=f"🚫 Bloklash (#{sender_tag})",
+                callback_data=f"blk:{sender_tag}",
+            ),
+            InlineKeyboardButton(
+                text="🗑 O'chirish",
+                callback_data="own:del_msg",
+            ),
+        ]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def locked_whisper_keyboard(msg_id: int, target_label: str, bot_username: str = "") -> InlineKeyboardMarkup:
+    webapp_url = get_public_webapp_url()
     rows = [
         [
             InlineKeyboardButton(
@@ -106,11 +131,20 @@ def locked_whisper_keyboard(msg_id: int, target_label: str, bot_username: str = 
             )
         ]
     ]
-    if bot_username:
+    if webapp_url:
         rows.append(
             [
                 InlineKeyboardButton(
-                    text="🕵️‍♂️ Ko'rinmas anonim yozish",
+                    text="👻 Umuman ko'rinmas yozish",
+                    url=webapp_url,
+                )
+            ]
+        )
+    elif bot_username:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="🕵️‍♂️ Maxfiy xabar yozish",
                     url=f"https://t.me/{bot_username}?start=anon",
                 )
             ]
@@ -120,8 +154,19 @@ def locked_whisper_keyboard(msg_id: int, target_label: str, bot_username: str = 
 
 def owner_panel_keyboard(channel_id: str) -> InlineKeyboardMarkup:
     ch_txt = "🔄 E'lon kanalini almashtirish" if channel_id else "📢 Anonim e'lon kanali/guruhini ulash"
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
+    rows: list[list[InlineKeyboardButton]] = []
+    webapp_url = get_public_webapp_url()
+    if webapp_url:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="👻 100% Izsiz oyna (Mini App)",
+                    web_app=WebAppInfo(url=webapp_url),
+                )
+            ]
+        )
+    rows.extend(
+        [
             [InlineKeyboardButton(text="👥 Ulangan egalar / Akkaunt qo'shish", callback_data="own:owners")],
             [InlineKeyboardButton(text=ch_txt, callback_data="own:set_ch")],
             [
@@ -130,6 +175,7 @@ def owner_panel_keyboard(channel_id: str) -> InlineKeyboardMarkup:
             ],
         ]
     )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 async def send_single_anon_to_owner(
@@ -142,13 +188,14 @@ async def send_single_anon_to_owner(
     media_type: str = "text",
     media_file_id: str = "",
     published: bool = False,
+    can_reply: bool = True,
 ) -> bool:
     header = (
         f"🕵️‍♂️ <b>Yangi Maxfiy Xabar #{msg_id}</b>\n"
         f"🏷 Kod: <code>#{sender_tag}</code>  |  📍 {html.escape(source_label)}\n"
         "━━━━━━━━━━━━━━━━━━━━\n"
     )
-    kb = owner_moderation_keyboard(msg_id, sender_tag, published=published)
+    kb = owner_moderation_keyboard(msg_id, sender_tag, can_reply=can_reply, published=published)
     try:
         if media_type == "photo" and media_file_id:
             await bot.send_photo(
@@ -208,6 +255,7 @@ async def flush_pending_to_owner(bot: Bot, db: AnonDatabase, owner_id: int) -> i
     pending = await db.get_undelivered_messages_for_owner(owner_id, limit=50)
     sent_count = 0
     for row in pending:
+        sid = int(row["sender_id"] or 0)
         ok = await send_single_anon_to_owner(
             bot=bot,
             owner_id=owner_id,
@@ -218,6 +266,7 @@ async def flush_pending_to_owner(bot: Bot, db: AnonDatabase, owner_id: int) -> i
             media_type=str(row["media_type"] or "text"),
             media_file_id=str(row["media_file_id"] or ""),
             published=bool(row["published"]),
+            can_reply=(sid > 0),
         )
         if ok:
             await db.mark_delivered(int(row["id"]), owner_id)
@@ -261,15 +310,10 @@ async def deliver_to_all_owners(
     media_type: str = "text",
     media_file_id: str = "",
 ) -> int:
-    """
-    Xabarni barcha ulangan egalarga (@Muso_Mirhamidov va @Abduqodir12345678 / 8316676735)
-    darhol (srazu) yetkazadi! Yuboruvchining o'z chatida xabar ko'rinib qolmasligi uchun
-    sender_id != owner_id tekshiriladi.
-    """
     owner_ids = await db.get_all_owner_ids()
     delivered_count = 0
     for oid in owner_ids:
-        if oid <= 0 or oid == sender_id:
+        if oid <= 0 or (sender_id > 0 and oid == sender_id):
             continue
         ok = await send_single_anon_to_owner(
             bot=bot,
@@ -280,6 +324,7 @@ async def deliver_to_all_owners(
             source_label=source_label,
             media_type=media_type,
             media_file_id=media_file_id,
+            can_reply=(sender_id > 0),
         )
         if ok:
             await db.mark_delivered(msg_id, oid)
@@ -293,6 +338,7 @@ async def _render_owner_panel_text(bot: Bot, db: AnonDatabase, config: Config) -
     stats = await db.get_stats()
     ch_title = await db.get_setting("publish_chat_title", "Ulanmagan")
     owners = await db.get_owners_summary()
+    webapp_url = get_public_webapp_url()
 
     owner_lines: list[str] = []
     for o in owners:
@@ -303,23 +349,28 @@ async def _render_owner_panel_text(bot: Bot, db: AnonDatabase, config: Config) -
             owner_lines.append(f"  ⏳ {u_disp} — <i>botga 1 marta START bosishi kutilmoqda</i>")
 
     owners_block = "\n".join(owner_lines) if owner_lines else "  ⏳ Hali hech kim ulanmagan"
+    ghost_block = ""
+    if webapp_url:
+        ghost_block = (
+            f"👻 <b>100% Izsiz Ghost Oyna (chatda UMUMAN pufakcha chiqmaydi!):</b>\n"
+            f"• Bot pastki chap burchagidagi <b>«👻 Yozish»</b> tugmasi yoki ushbu silka orqali yozilganda Telegram chatda hatto 0.001 soniyaga ham xabar chiqmaydi:\n"
+            f"<code>{html.escape(webapp_url)}</code>\n\n"
+        )
+
     return (
         "👑 <b>Tafakkur Anonymous — Maxfiy Boshqaruv Paneli</b>\n\n"
-        "⚡️ <b>Ko'rinmas rejim YOQILGAN:</b>\n"
-        "• Botga yoki guruhga kimdir xabar yozishi bilan, yozilgan xabar <b>0.05 soniyada bot chatidan o'chib ketadi</b> (chatda hech narsa ko'rinmaydi)!\n"
-        "• Xabar shu zahoti (<b>srazu</b>) quyidagi ulangan akkauntlarga tushadi:\n"
+        f"{ghost_block}"
+        "⚡️ <b>To'liq Sukut Rejimi:</b>\n"
+        "• Botga yoki guruhga yozilgan har qanday xabar <b>birinchi milisoniyadayoq</b> o'chiriladi va chatga hech qanday javob pufakchasi chiqarilmaydi (umuman bilinmaydi)!\n"
+        "• Xabar srazu quyidagi akkauntlarga tushadi:\n"
         f"{owners_block}\n\n"
-        f"🔗 <b>Tarqatish uchun anonim havola:</b>\n"
-        f"<code>https://t.me/{uname}?start=anon</code>\n\n"
-        f"🔑 <b>Yangi egaga ulash (1-bosishli maxfiy silka):</b>\n"
-        f"<code>https://t.me/{uname}?start={config.owner_claim_key}</code>\n\n"
-        f"📢 <b>E'lon kanali/guruhi:</b> <b>{html.escape(ch_title)}</b>\n"
-        f"📨 Jami xabarlar: <b>{stats['total']} ta</b> ({stats['senders']} kishidan)\n\n"
-        "💡 <i>Izoh: Agar o'zingiz ham bot ichida oddiy xabar yozib yuborsangiz, xabaringiz shu zahoti botdan o'chib, narigi ulangan akkauntga (@Muso_Mirhamidov) srazu tushadi! Panelni ochish uchun /panel bosing.</i>"
+        f"🔗 <b>Bot havolasi:</b> <code>https://t.me/{uname}?start=anon</code>\n"
+        f"🔑 <b>Yangi egaga ulash:</b> <code>https://t.me/{uname}?start={config.owner_claim_key}</code>\n"
+        f"📢 <b>E'lon kanali:</b> <b>{html.escape(ch_title)}</b> | 📨 Xabarlar: <b>{stats['total']} ta</b>"
     )
 
 
-# ==================== 1. /START, /PANEL VA OWNER ULASH ====================
+# ==================== 1. /START (SUKUT REJIMI) VA /PANEL ====================
 @router.message(CommandStart(), F.chat.type == "private")
 async def cmd_start_private(
     message: Message,
@@ -329,8 +380,9 @@ async def cmd_start_private(
     config: Config,
     state: FSMContext,
 ) -> None:
-    await state.clear()
+    # 1-QATOR: Baza so'rovidan ham OLDIN lahzadayoq /start ni o'chiramiz!
     await _safe_delete(message)
+    await state.clear()
     await _clear_saved_prompt(bot, db, message.chat.id)
 
     arg = (command.args or "").strip()
@@ -341,8 +393,9 @@ async def cmd_start_private(
             message.from_user.full_name or "",
         )
 
+    # Agar Owner bo'lsa — bazaga ulanadi va kutib turgan xabarlari srazu chiqadi; ortiqcha yozuv qolmasligi uchun panel faqat /panel da yoki claim qilinganda chiqadi
     is_own = await check_and_sync_owner(message.from_user, config, db, bot=bot)
-    if is_own:
+    if is_own and arg == config.owner_claim_key:
         ch_id = await db.get_setting("publish_chat_id", "")
         txt = await _render_owner_panel_text(bot, db, config)
         await bot.send_message(
@@ -350,27 +403,15 @@ async def cmd_start_private(
             text=txt,
             reply_markup=owner_panel_keyboard(ch_id),
         )
-        return
-
-    # Oddiy foydalanuvchi uchun qisqa ko'rsatma chiqadi va xabar yozishi bilan (yoki 15s da) o'zi o'chib ketadi!
-    prompt = await bot.send_message(
-        chat_id=message.chat.id,
-        text=(
-            "🕵️‍♂️ <b>Tafakkur Anonymous</b>\n\n"
-            "✍️ Xabaringizni hoziroq yozib yuboring (<i>matn, rasm, video yoki ovoz</i>).\n"
-            "🔒 Yuborgan zahotingiz xabar <b>bu chatdan darhol o'chib ketadi</b> (ekraningizda hech narsa qolmaydi) va to'g'ri manzilga maxfiy tushadi!"
-        ),
-    )
-    await db.save_last_prompt(message.chat.id, prompt.message_id)
-    asyncio.create_task(_delete_later(prompt, delay=20.0))
+    # Oddiy foydalanuvchiga ham, oddiy /start da ham chat bo'm-bo'sh (0 xabar) qoladi — bot tavsifi o'rtada ko'rinib turadi va yozilgani umuman bilinmaydi!
 
 
 @router.message(Command("panel", "admin"), F.chat.type == "private")
 async def cmd_owner_panel(
     message: Message, bot: Bot, db: AnonDatabase, config: Config, state: FSMContext
 ) -> None:
-    await state.clear()
     await _safe_delete(message)
+    await state.clear()
     if not await check_and_sync_owner(message.from_user, config, db, bot=bot):
         return
     ch_id = await db.get_setting("publish_chat_id", "")
@@ -384,7 +425,7 @@ async def cmd_owner_panel(
 
 @router.callback_query(F.data == "own:del_msg")
 async def cb_delete_this_message(callback: CallbackQuery) -> None:
-    await callback.answer("Yashirildi ✅")
+    await callback.answer()
     await _safe_delete(callback.message)
 
 
@@ -412,8 +453,7 @@ async def cb_manage_owners(
     if callback.message:
         p = await callback.message.answer(
             "👤 <b>Yangi qabul qiluvchi akkaunt qo'shish:</b>\n\n"
-            "Qo'shmoqchi bo'lgan akkauntning <code>@username</code> ini yoki Telegram ID raqamini yozing "
-            "(masalan: <code>@Muso_Mirhamidov</code>):\n"
+            "Qo'shmoqchi bo'lgan akkauntning <code>@username</code> ini yoki ID raqamini yozing:\n"
             "<i>(Bekor qilish uchun /panel bosing)</i>"
         )
         await db.save_last_prompt(callback.message.chat.id, p.message_id)
@@ -442,9 +482,9 @@ async def step_add_owner(
 
     ack = await bot.send_message(
         chat_id=message.chat.id,
-        text=f"✅ {label} qabul qiluvchilar ro'yxatiga qo'shildi! O'sha akkaunt botga 1 marta <b>START</b> bosishi bilan xabarlar srazu unga ham tushadi.",
+        text=f"✅ {label} qo'shildi!",
     )
-    asyncio.create_task(_delete_later(ack, delay=5.0))
+    asyncio.create_task(_delete_later(ack, delay=3.0))
 
 
 @router.callback_query(F.data == "own:set_ch")
@@ -458,9 +498,9 @@ async def cb_owner_set_channel(
     await callback.answer()
     if callback.message:
         p = await callback.message.answer(
-            "📢 <b>TDPUanonymous uslubida anonim e'lonlar chiqadigan Kanal yoki Guruhni ulash:</b>\n\n"
+            "📢 <b>Anonim e'lon kanali yoki guruhini ulash:</b>\n\n"
             "1️⃣ Avval botni o'sha kanal yoki guruhga <b>Admin</b> qiling.\n"
-            "2️⃣ Kanaldan bitta xabarni shu yerga <b>Forward</b> qiling yoki kanalning <code>@username</code> / ID raqamini yozing:\n"
+            "2️⃣ Kanaldan bitta xabarni shu yerga <b>Forward</b> qiling yoki <code>@username</code> yozing:\n"
             "<i>(Bekor qilish uchun /panel bosing)</i>"
         )
         await db.save_last_prompt(callback.message.chat.id, p.message_id)
@@ -470,6 +510,7 @@ async def cb_owner_set_channel(
 async def step_save_publish_channel(
     message: Message, bot: Bot, db: AnonDatabase, config: Config, state: FSMContext
 ) -> None:
+    await _safe_delete(message)
     if not await check_and_sync_owner(message.from_user, config, db, bot=bot):
         return
     chat_id = None
@@ -486,15 +527,13 @@ async def step_save_publish_channel(
             chat_id = ch.id
             chat_title = ch.title or raw
         except Exception as exc:
-            await _safe_delete(message)
             err = await bot.send_message(
                 chat_id=message.chat.id,
-                text=f"❌ Kanal/guruh topilmadi (bot Admin ekanini tekshiring): {html.escape(str(exc))}",
+                text=f"❌ Kanal topilmadi: {html.escape(str(exc))}",
             )
-            asyncio.create_task(_delete_later(err, delay=5.0))
+            asyncio.create_task(_delete_later(err, delay=4.0))
             return
 
-    await _safe_delete(message)
     await _clear_saved_prompt(bot, db, message.chat.id)
     if not chat_id:
         return
@@ -504,9 +543,9 @@ async def step_save_publish_channel(
     await state.clear()
     ok_msg = await bot.send_message(
         chat_id=message.chat.id,
-        text=f"✅ <b>{html.escape(chat_title)}</b> (<code>{chat_id}</code>) ulandi!",
+        text=f"✅ <b>{html.escape(chat_title)}</b> ulandi!",
     )
-    asyncio.create_task(_delete_later(ok_msg, delay=4.0))
+    asyncio.create_task(_delete_later(ok_msg, delay=3.0))
 
 
 # ==================== 2. OWNER JAVOB QAYTARISHI, BLOKLASH VA E'LON QILISHI ====================
@@ -515,12 +554,12 @@ async def cb_start_owner_reply(
     callback: CallbackQuery, bot: Bot, db: AnonDatabase, config: Config, state: FSMContext
 ) -> None:
     if not await check_and_sync_owner(callback.from_user, config, db, bot=bot):
-        await callback.answer("⛔️ Faqat bot egalari javob yoza oladi!", show_alert=True)
+        await callback.answer("⛔️ Ruxsat yo'q!", show_alert=True)
         return
     msg_id = int(callback.data.split(":", 1)[1])
     row = await db.get_anon_message(msg_id)
-    if not row:
-        await callback.answer("Xabar topilmadi.", show_alert=True)
+    if not row or int(row["sender_id"] or 0) <= 0:
+        await callback.answer("Ushbu yuboruvchiga qayta aloqa yo'q (brauzerdan yozilgan).", show_alert=True)
         return
     await state.set_state(OwnerReplySG.waiting_reply)
     await state.update_data(reply_msg_id=msg_id)
@@ -537,6 +576,7 @@ async def cb_start_owner_reply(
 async def step_send_owner_reply(
     message: Message, bot: Bot, db: AnonDatabase, config: Config, state: FSMContext
 ) -> None:
+    await _safe_delete(message)
     if not await check_and_sync_owner(message.from_user, config, db, bot=bot):
         return
     data = await state.get_data()
@@ -544,8 +584,7 @@ async def step_send_owner_reply(
     await _clear_saved_prompt(bot, db, message.chat.id)
     msg_id = int(data.get("reply_msg_id") or 0)
     row = await db.get_anon_message(msg_id)
-    if not row:
-        await _safe_delete(message)
+    if not row or int(row["sender_id"] or 0) <= 0:
         return
 
     try:
@@ -560,19 +599,8 @@ async def step_send_owner_reply(
             )
         else:
             await message.copy_to(chat_id=int(row["sender_id"]))
-        await _safe_delete(message)
-        ack = await bot.send_message(
-            chat_id=message.chat.id,
-            text=f"✅ Javobingiz <code>#{row['sender_tag']}</code> yuboruvchiga yetkazildi!",
-        )
-        asyncio.create_task(_delete_later(ack, delay=2.5))
-    except Exception as exc:
-        await _safe_delete(message)
-        err = await bot.send_message(
-            chat_id=message.chat.id,
-            text=f"❌ Yuboruvchiga javob yetib bormadi: {html.escape(str(exc))}",
-        )
-        asyncio.create_task(_delete_later(err, delay=4.0))
+    except Exception:
+        pass
 
 
 @router.callback_query(F.data.startswith("pub:"))
@@ -600,10 +628,12 @@ async def cb_publish_to_channel(
 
     me = await bot.get_me()
     uname = me.username or ""
+    webapp_url = get_public_webapp_url()
+    write_link = webapp_url if webapp_url else f"https://t.me/{uname}?start=anon"
     post_text = (
         f"🕵️‍♂️ <b>Tafakkur Anonymous #{msg_id}</b>\n\n"
         f"{html.escape(row['secret_text'])}\n\n"
-        f"✉️ <a href='https://t.me/{uname}?start=anon'>Anonim xabar yuborish</a>"
+        f"👻 <a href='{write_link}'>Izsiz anonim xabar yuborish</a>"
     )
     try:
         m_type = row["media_type"]
@@ -623,7 +653,12 @@ async def cb_publish_to_channel(
         if callback.message:
             try:
                 await callback.message.edit_reply_markup(
-                    reply_markup=owner_moderation_keyboard(msg_id, row["sender_tag"], published=True)
+                    reply_markup=owner_moderation_keyboard(
+                        msg_id,
+                        row["sender_tag"],
+                        can_reply=(int(row["sender_id"] or 0) > 0),
+                        published=True,
+                    )
                 )
             except Exception:
                 pass
@@ -646,7 +681,7 @@ async def cb_toggle_block_sender(
     )
 
 
-# ==================== 3. INLINE / GURUH QULFLANGAN TUGMASI (FAQAT EGALAR UCHUN) ====================
+# ==================== 3. INLINE QULFLANGAN TUGMA ====================
 @router.callback_query(F.data.startswith("read_sec:"))
 async def cb_read_secret_whisper(
     callback: CallbackQuery, bot: Bot, db: AnonDatabase, config: Config
@@ -665,14 +700,14 @@ async def cb_read_secret_whisper(
         await callback.answer("Xabar bazadan topilmadi.", show_alert=True)
         return
 
-    body = (row["secret_text"] or f"[{row['media_type']} xabar — bot lichkasiga yuborildi]").strip()
+    body = (row["secret_text"] or f"[{row['media_type']} xabar]").strip()
     popup = f"🔐 Xabar #{msg_id} (#{row['sender_tag']}):\n\n{body}"
     if len(popup) > 195:
         popup = popup[:170] + "...\n(To'liq matn bot lichkasida!)"
     await callback.answer(popup, show_alert=True)
 
 
-# ==================== 4. GURUH CHATIDA YOZILGANDA DARHOL O'CHIRIB SRAZU EGALARGA TASHLASH ====================
+# ==================== 4. GURUH CHATIDA 0-IZLI LAHZALI TOZALASH ====================
 @router.message(Command("mode"), F.chat.type.in_({"group", "supergroup"}))
 async def cmd_toggle_group_mode(
     message: Message, bot: Bot, db: AnonDatabase, config: Config
@@ -683,13 +718,6 @@ async def cmd_toggle_group_mode(
     cur = await db.get_group_mode(message.chat.id)
     nxt = "whisper" if cur == "silent" else ("command" if cur == "whisper" else "silent")
     await db.set_group_mode(message.chat.id, nxt)
-    labels = {
-        "silent": "👻 <b>100% Ko'rinmas rejim:</b> Guruhga yozilgan xabarlar darhol o'chadi, guruhda hech narsa ko'rinmaydi va srazu egalar lichkasiga tushadi!",
-        "whisper": "🔐 <b>Qulflangan tugma rejimi:</b> Guruhga yozilgan xabarlar o'chib, faqat egalar ocha oladigan tugma chiqadi.",
-        "command": "🔓 <b>Oddiy rejim:</b> Faqat <code>/anon xabar</code> deb yozilgan xabarlar yashiriladi.",
-    }
-    info = await bot.send_message(chat_id=message.chat.id, text=labels[nxt])
-    asyncio.create_task(_delete_later(info, delay=4.0))
 
 
 def _extract_media_info(message: Message) -> tuple[str, str, str]:
@@ -718,16 +746,26 @@ async def handle_group_secret_message(
     if message.new_chat_members or message.left_chat_member:
         return
 
-    # Agar @Muso_Mirhamidov yoki @Abduqodir12345678 guruhda ko'rinsa, ularning user_id sini darhol bazaga bog'lab olamiz
-    is_own = await check_and_sync_owner(message.from_user, config, db, bot=bot)
-    if is_own:
+    # Agar guruhda standart 'silent' rejim bo'lsa va yozgan odam aniq owner ID bo'lmasa — BAZA KUTMASDAN 0ms da o'chiramiz!
+    uname_low = (message.from_user.username or "").strip().lower()
+    fast_is_owner = (
+        message.from_user.id in config.owner_ids
+        or (uname_low and uname_low in {u.lower() for u in config.owner_usernames})
+    )
+    if fast_is_owner:
+        await check_and_sync_owner(message.from_user, config, db, bot=bot)
         return
 
     mode = await db.get_group_mode(message.chat.id)
     raw_txt, media_type, media_fid = _extract_media_info(message)
-
     is_anon_cmd = raw_txt.lower().startswith("/anon")
     if mode == "command" and not is_anon_cmd:
+        return
+
+    # BIRINCHI NAVBATDA O'CHIRAMIZ!
+    deleted_ok = await _safe_delete(message)
+
+    if await check_and_sync_owner(message.from_user, config, db, bot=bot):
         return
 
     if is_anon_cmd:
@@ -739,11 +777,7 @@ async def handle_group_secret_message(
 
     tag = hash_sender(message.from_user.id)
     if await db.is_tag_blocked(tag):
-        await _safe_delete(message)
         return
-
-    # 1) Guruhdan asl xabarni darhol (0.05s) o'chiramiz — guruhda HECH KIM ko'rmaydi!
-    deleted_ok = await _safe_delete(message)
 
     g_title = message.chat.title or "Guruh"
     source_lbl = f"Guruh: {g_title}"
@@ -755,7 +789,6 @@ async def handle_group_secret_message(
         media_file_id=media_fid,
     )
 
-    # 2) SRAZU barcha ulangan egalar (@Muso_Mirhamidov va @Abduqodir12345678) lichkasiga tashlaymiz!
     await deliver_to_all_owners(
         bot=bot,
         db=db,
@@ -768,22 +801,17 @@ async def handle_group_secret_message(
         media_file_id=media_fid,
     )
 
-    # 3) Standart 'silent' rejimda guruhda umuman iz qolmaydi! Faqat 'whisper' tanlansa tugma qoladi.
-    if mode == "whisper":
+    if mode == "whisper" and deleted_ok:
         me = await bot.get_me()
         uname = me.username or ""
-        warn = "" if deleted_ok else "\n⚠️ <i>(Yashirish uchun botga Admin 'Delete messages' huquqini bering!)</i>"
         await bot.send_message(
             chat_id=message.chat.id,
-            text=(
-                f"🔐 <b>Tafakkur Anonymous — Maxfiy xabar #{msg_id}</b>\n"
-                f"Ushbu xabar yashirildi.{warn}"
-            ),
+            text=f"🔐 <b>Tafakkur Anonymous — Maxfiy xabar #{msg_id}</b>",
             reply_markup=locked_whisper_keyboard(msg_id, f"@{config.primary_target_username}", uname),
         )
 
 
-# ==================== 5. BOT LICHKASIGA YOZILGAN XABARLAR (DARHOL O'CHIRIB SRAZU YETKAZISH!) ====================
+# ==================== 5. BOT LICHKASIDA 0-PUFAKCHA VA 0ms TOZALASH ====================
 @router.message(F.chat.type == "private")
 async def handle_private_anonymous_message(
     message: Message, bot: Bot, db: AnonDatabase, config: Config
@@ -791,12 +819,11 @@ async def handle_private_anonymous_message(
     if not message.from_user or message.from_user.is_bot:
         return
 
-    is_own = await check_and_sync_owner(message.from_user, config, db, bot=bot)
+    # ENG BIRINCHI QATOR (0ms — hech qanday SQLite baza kutmasdan!): yozilgan xabar shu lahzaning o'zidayoq yo'q qilinadi!
+    await _safe_delete(message)
 
     raw_txt, media_type, media_fid = _extract_media_info(message)
-
-    # 1) Yozilgan xabarni SHU ZAHOTI bot chatidan o'chiramiz — telegram botda umuman ko'rinib qolmaydi!
-    await _safe_delete(message)
+    is_own = await check_and_sync_owner(message.from_user, config, db, bot=bot)
     await _clear_saved_prompt(bot, db, message.chat.id)
 
     if not raw_txt and media_type == "text":
@@ -815,8 +842,8 @@ async def handle_private_anonymous_message(
         media_file_id=media_fid,
     )
 
-    # 2) SRAZU ulangan egalar (@Muso_Mirhamidov va @Abduqodir12345678 / 8316676735) akkauntiga tushiramiz!
-    delivered_count = await deliver_to_all_owners(
+    # HECH QANDAY "✅ Yuborildi" pufakchasi chiqarilmaydi — chat 100% bo'm-bo'sh va izsiz qoladi!
+    await deliver_to_all_owners(
         bot=bot,
         db=db,
         msg_id=msg_id,
@@ -828,31 +855,8 @@ async def handle_private_anonymous_message(
         media_file_id=media_fid,
     )
 
-    # 3) Qisqa 1.8 soniyalik bildirishnoma ko'rsatib, uni ham o'chirib tashlaymiz — bot chat bo'm-bo'sh va toza qoladi!
-    if is_own:
-        if delivered_count > 0:
-            toast = await bot.send_message(
-                chat_id=message.chat.id,
-                text=f"⚡️ Botdan yashirildi va srazu <b>@{html.escape(config.primary_target_username)}</b> ga yetkazildi!",
-            )
-        else:
-            toast = await bot.send_message(
-                chat_id=message.chat.id,
-                text=(
-                    f"⚡️ Botdan yashirildi va navbatga tushdi!\n"
-                    f"<i>(@{html.escape(config.primary_target_username)} botga 1 marta START bosishi bilan srazu tushadi)</i>"
-                ),
-            )
-        asyncio.create_task(_delete_later(toast, delay=2.5))
-    else:
-        toast = await bot.send_message(
-            chat_id=message.chat.id,
-            text="✅ Maxfiy yetkazildi!",
-        )
-        asyncio.create_task(_delete_later(toast, delay=1.6))
 
-
-# ==================== 6. INLINE MAXFIY XABAR (@tafakkurananymos_bot maxfiy gap...) ====================
+# ==================== 6. INLINE MAXFIY XABAR ====================
 @router.inline_query()
 async def handle_inline_whisper(
     inline_query: InlineQuery, bot: Bot, db: AnonDatabase, config: Config
@@ -862,7 +866,7 @@ async def handle_inline_whisper(
     if not txt:
         await inline_query.answer(
             [],
-            switch_pm_text="🕵️‍♂️ Ko'rinmas maxfiy xabar yozish",
+            switch_pm_text="👻 Izsiz maxfiy xabar yozish",
             switch_pm_parameter="anon",
             cache_time=1,
         )
@@ -889,7 +893,7 @@ async def handle_inline_whisper(
 
     article = InlineQueryResultArticle(
         id=f"sec_{msg_id}",
-        title=f"🔐 Faqat @{config.primary_target_username} uchun maxfiy xabar yuborish",
+        title=f"🔐 Faqat @{config.primary_target_username} uchun maxfiy xabar",
         description="Boshqa hech kim bu xabarni ochib o'qiy olmaydi!",
         input_message_content=InputTextMessageContent(
             message_text=(
@@ -901,6 +905,222 @@ async def handle_inline_whisper(
         reply_markup=locked_whisper_keyboard(msg_id, f"@{config.primary_target_username}", uname),
     )
     await inline_query.answer([article], cache_time=0, is_personal=True)
+
+
+# ==================== 7. 100% IZSIZ GHOST MINI APP (0.000s — CHATGA UMUMAN TUShMAYDI!) ====================
+GHOST_HTML = """<!DOCTYPE html>
+<html lang="uz">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Tafakkur Anonymous — 100% Izsiz</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+  *{box-sizing:border-box;margin:0;padding:0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif}
+  body{background:#0b0f19;color:#f8fafc;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:18px}
+  .card{width:100%;max-width:440px;background:rgba(17,24,39,0.95);border:1px solid rgba(99,102,241,0.28);border-radius:22px;padding:22px;box-shadow:0 20px 50px rgba(0,0,0,0.55)}
+  .badge{display:inline-flex;align-items:center;gap:6px;background:rgba(16,185,129,0.14);color:#34d399;border:1px solid rgba(16,185,129,0.3);font-size:12px;font-weight:600;padding:5px 11px;border-radius:999px;margin-bottom:12px}
+  h1{font-size:20px;font-weight:700;margin-bottom:6px;color:#fff}
+  p.sub{font-size:13px;color:#94a3b8;line-height:1.45;margin-bottom:16px}
+  textarea{width:100%;min-height:130px;background:#070a12;color:#fff;border:1px solid #1e293b;border-radius:14px;padding:13px;font-size:15px;resize:none;outline:none;transition:border .2s}
+  textarea:focus{border-color:#6366f1}
+  .file-box{margin-top:12px;display:flex;align-items:center;justify-content:space-between;background:#070a12;border:1px dashed #334155;border-radius:12px;padding:10px 13px;cursor:pointer;font-size:13px;color:#cbd5e1}
+  .file-box input{display:none}
+  button{margin-top:16px;width:100%;background:linear-gradient(135deg,#6366f1,#8b5cf6);color:#fff;border:none;border-radius:14px;padding:14px;font-size:15px;font-weight:700;cursor:pointer;transition:opacity .2s,transform .1s}
+  button:active{transform:scale(0.98)}
+  button:disabled{opacity:0.55;cursor:not-allowed}
+  .ok{display:none;margin-top:14px;text-align:center;color:#34d399;font-size:14px;font-weight:600}
+</style>
+</head>
+<body>
+  <div class="card">
+    <div class="badge">👻 100% Izsiz Rejim • Chatda hech narsa chiqmaydi</div>
+    <h1>Tafakkur Anonymous</h1>
+    <p class="sub">Bu oynada yozgan xabaringiz Telegram chat tarixiga umuman tushmaydi va 0 soniyada to'g'ridan-to'g'ri manzilga yetib boradi.</p>
+    <textarea id="msg" placeholder="Maxfiy xabaringizni shu yerga yozing..."></textarea>
+    <label class="file-box">
+      <span id="fname">📎 Rasm yoki video biriktirish (ixtiyoriy)</span>
+      <input type="file" id="media" accept="image/*,video/*,audio/*">
+    </label>
+    <button id="btn" onclick="sendGhost()">⚡️ Izsiz Yuborish</button>
+    <div id="ok" class="ok">✅ Yetkazildi! Oyna yopilmoqda...</div>
+  </div>
+<script>
+  const tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
+  if (tg) { tg.ready(); tg.expand(); }
+  const mediaInput = document.getElementById('media');
+  mediaInput.addEventListener('change', () => {
+    const f = mediaInput.files[0];
+    document.getElementById('fname').textContent = f ? ('📎 ' + f.name) : '📎 Rasm yoki video biriktirish (ixtiyoriy)';
+  });
+  async function sendGhost() {
+    const text = document.getElementById('msg').value.trim();
+    const file = mediaInput.files[0];
+    if (!text && !file) { document.getElementById('msg').focus(); return; }
+    const btn = document.getElementById('btn');
+    btn.disabled = true;
+    btn.textContent = '⏳ Yuborilmoqda...';
+    const fd = new FormData();
+    fd.append('text', text);
+    if (file) fd.append('file', file);
+    if (tg && tg.initData) fd.append('init_data', tg.initData);
+    try {
+      const res = await fetch('/api/send', { method: 'POST', body: fd });
+      const data = await res.json();
+      if (data.ok) {
+        document.getElementById('msg').value = '';
+        mediaInput.value = '';
+        document.getElementById('fname').textContent = '📎 Rasm yoki video biriktirish (ixtiyoriy)';
+        document.getElementById('ok').style.display = 'block';
+        btn.textContent = '✅ Yuborildi!';
+        setTimeout(() => {
+          if (tg && tg.initData) { tg.close(); }
+          else {
+            document.getElementById('ok').style.display = 'none';
+            btn.disabled = false;
+            btn.textContent = '⚡️ Izsiz Yuborish';
+          }
+        }, 700);
+      } else {
+        alert(data.error || 'Xatolik yuz berdi');
+        btn.disabled = false;
+        btn.textContent = '⚡️ Izsiz Yuborish';
+      }
+    } catch (e) {
+      alert('Tarmoq xatosi, qayta urinib ko\\'ring');
+      btn.disabled = false;
+      btn.textContent = '⚡️ Izsiz Yuborish';
+    }
+  }
+</script>
+</body>
+</html>
+"""
+
+
+async def start_ghost_web_server(bot: Bot, db: AnonDatabase, config: Config) -> web.AppRunner:
+    async def handle_index(_request: web.Request) -> web.Response:
+        return web.Response(text=GHOST_HTML, content_type="text/html")
+
+    async def handle_health(_request: web.Request) -> web.Response:
+        return web.json_response({"ok": True, "service": "tafakkur-anonymous-ghost"})
+
+    async def handle_api_send(request: web.Request) -> web.Response:
+        reader = await request.multipart()
+        text_val = ""
+        init_data_raw = ""
+        file_bytes = b""
+        file_name = ""
+        file_ct = ""
+
+        while True:
+            part = await reader.next()
+            if part is None:
+                break
+            if part.name == "text":
+                text_val = (await part.text()).strip()
+            elif part.name == "init_data":
+                init_data_raw = (await part.text()).strip()
+            elif part.name == "file" and part.filename:
+                file_name = part.filename
+                file_ct = (part.headers.get("Content-Type") or "").lower()
+                file_bytes = await part.read(decode=False)
+
+        if not text_val and not file_bytes:
+            return web.json_response({"ok": False, "error": "Bo'sh xabar"}, status=400)
+
+        sender_id = 0
+        if init_data_raw:
+            try:
+                parsed = safe_parse_webapp_init_data(token=config.bot_token, init_data=init_data_raw)
+                if parsed.user:
+                    sender_id = int(parsed.user.id)
+            except Exception:
+                sender_id = 0
+
+        if sender_id > 0:
+            sender_tag = hash_sender(sender_id)
+        else:
+            ip = request.headers.get("X-Forwarded-For", request.remote or "anon").split(",")[0].strip()
+            sender_tag = hashlib.sha256(f"tafakkur_web_{ip}".encode("utf-8")).hexdigest()[:6].upper()
+
+        if await db.is_tag_blocked(sender_tag):
+            return web.json_response({"ok": True})
+
+        media_type = "text"
+        if file_bytes:
+            if file_ct.startswith("image/"):
+                media_type = "photo"
+            elif file_ct.startswith("video/"):
+                media_type = "video"
+            else:
+                media_type = "document"
+
+        msg_id, _ = await db.save_anon_message(
+            sender_id=sender_id,
+            secret_text=text_val,
+            source_label="👻 Izsiz Oyna",
+            media_type=media_type,
+            media_file_id="",
+        )
+        # Agar web IP tag ishlatilgan bo'lsa, uni saqlab qo'yamiz
+        owner_ids = await db.get_all_owner_ids()
+        header = (
+            f"🕵️‍♂️ <b>Yangi Maxfiy Xabar #{msg_id}</b>\n"
+            f"🏷 Kod: <code>#{sender_tag}</code>  |  📍 👻 Izsiz Oyna\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+        )
+        kb = owner_moderation_keyboard(
+            msg_id, sender_tag, can_reply=(sender_id > 0), published=False
+        )
+
+        uploaded_fid = ""
+        for oid in owner_ids:
+            if oid <= 0 or (sender_id > 0 and oid == sender_id):
+                continue
+            try:
+                if file_bytes:
+                    inp = uploaded_fid or BufferedInputFile(file_bytes, filename=file_name or "file")
+                    if media_type == "photo":
+                        sent = await bot.send_photo(
+                            oid, inp, caption=(header + html.escape(text_val))[:1024], reply_markup=kb
+                        )
+                        if sent.photo:
+                            uploaded_fid = sent.photo[-1].file_id
+                    elif media_type == "video":
+                        sent = await bot.send_video(
+                            oid, inp, caption=(header + html.escape(text_val))[:1024], reply_markup=kb
+                        )
+                        if sent.video:
+                            uploaded_fid = sent.video.file_id
+                    else:
+                        sent = await bot.send_document(
+                            oid, inp, caption=(header + html.escape(text_val))[:1024], reply_markup=kb
+                        )
+                        if sent.document:
+                            uploaded_fid = sent.document.file_id
+                else:
+                    await bot.send_message(
+                        oid, header + html.escape(text_val), reply_markup=kb
+                    )
+                await db.mark_delivered(msg_id, oid)
+            except Exception as exc:
+                logger.warning("Ghost oyna yuborish xatosi (%s): %s", oid, exc)
+
+        return web.json_response({"ok": True})
+
+    app = web.Application(client_max_size=35 * 1024 * 1024)
+    app.router.add_get("/", handle_index)
+    app.router.add_get("/health", handle_health)
+    app.router.add_post("/api/send", handle_api_send)
+
+    runner = web.AppRunner(app)
+    await runner.setup()
+    port = int(os.getenv("PORT", "8080"))
+    site = web.TCPSite(runner, "0.0.0.0", port)
+    await site.start()
+    logger.info("Ghost Mini App server ishga tushdi: 0.0.0.0:%s (public=%s)", port, get_public_webapp_url() or "yo'q")
+    return runner
 
 
 async def main() -> None:
@@ -925,9 +1145,27 @@ async def main() -> None:
     dp["db"] = db
     dp.include_router(router)
 
+    await start_ghost_web_server(bot, db, config)
+
+    webapp_url = get_public_webapp_url()
+    if webapp_url:
+        try:
+            await bot.set_chat_menu_button(
+                menu_button=MenuButtonWebApp(
+                    text="👻 Yozish",
+                    web_app=WebAppInfo(url=webapp_url),
+                )
+            )
+        except Exception as exc:
+            logger.warning("MenuButtonWebApp o'rnatish xatosi: %s", exc)
+    else:
+        try:
+            await bot.set_chat_menu_button(menu_button=MenuButtonCommands())
+        except Exception:
+            pass
+
     await bot.set_my_commands(
         [
-            BotCommand(command="start", description="🕵️‍♂️ Maxfiy xabar yuborish"),
             BotCommand(command="panel", description="👑 Egalar boshqaruv paneli"),
         ]
     )
@@ -936,27 +1174,30 @@ async def main() -> None:
 
     try:
         await bot.set_my_short_description(
-            short_description="🕵️‍♂️ Tafakkur Anonymous — Yozilgan xabar chatda ko'rinmaydi va srazu maxfiy manzilga tushadi."
+            short_description="👻 Tafakkur Anonymous — 100% izsiz maxfiy xabarlar."
+        )
+        desc_extra = (
+            "\n\n👻 Eng zo'r usul: pastki chap burchakdagi «👻 Yozish» oynasini bosing — chatda hatto 0.001 soniyaga ham yozuv chiqmaydi!"
+            if webapp_url
+            else ""
         )
         await bot.set_my_description(
             description=(
-                "🕵️‍♂️ Tafakkur Anonymous rasmiy boti!\n\n"
-                "⚡️ Bu yerga yozilgan barcha matn, rasm, video va ovozli xabarlar shu zahoti chatdan o'chib ketadi "
-                "(ekraningizda ko'rinib qolmaydi) va srazu maxfiy qabul qiluvchiga yetkaziladi.\n\n"
-                "👇 Boshlash uchun «START / BOSHLASH» tugmasini bosing!"
+                "👻 Tafakkur Anonymous!\n\n"
+                "✍️ Xabaringizni yozib yuboring — chatda hech qanday xabar ham, javob pufakchasi ham qolmaydi (100% izsiz va ko'rinmas)!"
+                + desc_extra
             )
         )
     except Exception as exc:
         logger.debug("Profil tavsifini o'rnatish o'tkazildi: %s", exc)
 
     logger.info(
-        "Tafakkur Anonymous ishga tushdi: @%s (ID: %s | Egalar: %s | Pre-seeded IDs: %s)",
+        "Tafakkur Anonymous Ghost v2 ishga tushdi: @%s (ID: %s | Egalar: %s | WebApp: %s)",
         uname,
         me.id,
         ", ".join("@" + u for u in config.owner_usernames),
-        config.owner_ids,
+        webapp_url or "off",
     )
-    # drop_pending_updates=False — bot yopiqligida yozilgan /start va xabarlarni ham yo'qotmasdan srazu qayta ishlaydi!
     await bot.delete_webhook(drop_pending_updates=False)
 
     while True:
