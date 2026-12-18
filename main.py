@@ -27,10 +27,14 @@ from aiogram.types import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     InputProfilePhotoStatic,
+    KeyboardButton,
+    KeyboardButtonRequestChat,
     MenuButtonCommands,
     MenuButtonDefault,
     Message,
     MessageOriginChannel,
+    ReplyKeyboardMarkup,
+    ReplyKeyboardRemove,
     Update,
     User,
 )
@@ -187,11 +191,33 @@ def owner_panel_keyboard(channel_id: str) -> InlineKeyboardMarkup:
 
 
 def _format_clean_message(msg_id: int, secret_text: str) -> str:
-    """Faqat nechanchi raqamligi (#1, #2, #3...) va nima so'zligi — ortiqcha hech narsa yo'q!"""
+    """Kanal uchun: faqat nechanchi raqamligi (#1, #2, #3...) va nima so'zligi (ismi ko'rinmaydi)."""
     body = html.escape(secret_text.strip()) if secret_text and secret_text.strip() else ""
     if body:
         return f"<b>#{msg_id}</b>\n{body}"
     return f"<b>#{msg_id}</b>"
+
+
+def _format_owner_message(
+    msg_id: int,
+    secret_text: str,
+    sender_id: int = 0,
+    sender_name: str = "",
+    sender_username: str = "",
+) -> str:
+    """Siz va @Muso_Mirhamidov uchun: raqami, yuborgan odamning ismi va yozgan so'zi."""
+    disp_name = html.escape((sender_name or "Foydalanuvchi").strip())
+    if sender_id > 0:
+        who = f"<a href='tg://user?id={sender_id}'>{disp_name}</a>"
+    else:
+        who = disp_name
+    clean_u = (sender_username or "").strip().lstrip("@")
+    if clean_u:
+        who += f" (@{html.escape(clean_u)})"
+    body = html.escape(secret_text.strip()) if secret_text and secret_text.strip() else ""
+    if body:
+        return f"<b>#{msg_id}</b> — 👤 {who}\n{body}"
+    return f"<b>#{msg_id}</b> — 👤 {who}"
 
 
 async def send_single_anon_to_owner(
@@ -199,11 +225,20 @@ async def send_single_anon_to_owner(
     owner_id: int,
     msg_id: int,
     secret_text: str,
+    sender_id: int = 0,
+    sender_name: str = "",
+    sender_username: str = "",
     media_type: str = "text",
     media_file_id: str = "",
     published: bool = False,
 ) -> bool:
-    formatted = _format_clean_message(msg_id, secret_text)
+    formatted = _format_owner_message(
+        msg_id=msg_id,
+        secret_text=secret_text,
+        sender_id=sender_id,
+        sender_name=sender_name,
+        sender_username=sender_username,
+    )
     kb = owner_single_publish_keyboard(msg_id, published=published)
     try:
         if media_type == "photo" and media_file_id:
@@ -269,6 +304,9 @@ async def flush_pending_to_owner(bot: Bot, db: AnonDatabase, owner_id: int) -> i
             owner_id=owner_id,
             msg_id=int(row["id"]),
             secret_text=str(row["secret_text"] or ""),
+            sender_id=int(row.get("sender_id") or 0),
+            sender_name=str(row.get("sender_name") or ""),
+            sender_username=str(row.get("sender_username") or ""),
             media_type=str(row["media_type"] or "text"),
             media_file_id=str(row["media_file_id"] or ""),
             published=bool(row["published"]),
@@ -302,6 +340,8 @@ async def deliver_to_all_owners(
     msg_id: int,
     sender_id: int,
     secret_text: str,
+    sender_name: str = "",
+    sender_username: str = "",
     media_type: str = "text",
     media_file_id: str = "",
 ) -> int:
@@ -315,6 +355,9 @@ async def deliver_to_all_owners(
             owner_id=oid,
             msg_id=msg_id,
             secret_text=secret_text,
+            sender_id=sender_id,
+            sender_name=sender_name,
+            sender_username=sender_username,
             media_type=media_type,
             media_file_id=media_file_id,
         )
@@ -370,9 +413,9 @@ async def on_bot_added_as_admin(
                 try:
                     note = await bot.send_message(
                         chat_id=oid,
-                        text=f"✅ <b>«{html.escape(ch_title)}»</b> kanali avtomatik ulandi!",
+                        text=f"✅ <b>«{html.escape(ch_title)}»</b> kanali avtomatik ulandi! (ID: <code>{event.chat.id}</code>)",
                     )
-                    asyncio.create_task(_delete_later(note, delay=4.0))
+                    asyncio.create_task(_delete_later(note, delay=6.0))
                 except Exception:
                     pass
     elif event.chat.type in {"group", "supergroup"}:
@@ -380,6 +423,28 @@ async def on_bot_added_as_admin(
         if not current_ch:
             await db.set_setting("publish_chat_id", str(event.chat.id))
             await db.set_setting("publish_chat_title", event.chat.title or "Tafakkur ananymus")
+
+
+# ==================== KANALDA POST YOZILSA HAM AVTOMATIK TANIB OLISH ====================
+@router.channel_post()
+async def on_any_channel_post(message: Message, bot: Bot, db: AnonDatabase) -> None:
+    ch_title = message.chat.title or "Tafakkur ananymus"
+    cur_id = await db.get_setting("publish_chat_id", "")
+    if cur_id != str(message.chat.id):
+        await db.set_setting("publish_chat_id", str(message.chat.id))
+        await db.set_setting("publish_chat_title", ch_title)
+        for oid in await db.get_all_owner_ids():
+            if oid > 0:
+                try:
+                    note = await bot.send_message(
+                        chat_id=oid,
+                        text=f"✅ <b>«{html.escape(ch_title)}»</b> kanali ulandi! (ID: <code>{message.chat.id}</code>)",
+                    )
+                    asyncio.create_task(_delete_later(note, delay=5.0))
+                except Exception:
+                    pass
+    if (message.text or "").strip().lower() in {"/link", "/start", "/ulash"}:
+        await _safe_delete(message)
 
 
 # ==================== 1. /START VA FAQAT 2 EGAGA KO'RINADIGAN /PANEL ====================
@@ -552,12 +617,58 @@ async def cb_owner_set_channel(
     await state.set_state(LinkChannelSG.waiting_channel)
     await callback.answer()
     if callback.message:
+        picker_kb = ReplyKeyboardMarkup(
+            keyboard=[
+                [
+                    KeyboardButton(
+                        text="📢 Ro'yxatdan «Tafakkur ananymus» kanalini tanlash",
+                        request_chat=KeyboardButtonRequestChat(
+                            request_id=777,
+                            chat_is_channel=True,
+                        ),
+                    )
+                ]
+            ],
+            resize_keyboard=True,
+            one_time_keyboard=True,
+        )
         p = await callback.message.answer(
-            "📢 <b>Tafakkur ananymus kanalini ulash:</b>\n\n"
-            "Botni kanalga <b>Admin</b> qiling va kanaldan bitta postni shu yerga <b>Forward</b> qiling (yoki kanal <code>@username</code> ini yozing):\n"
-            "<i>(Bekor qilish uchun /panel bosing)</i>"
+            "📢 <b>Pastdagi tugmani bosib ro'yxatdan «Tafakkur ananymus» kanalini tanlang</b> "
+            "(yoki kanal <code>@username</code> ini yozing):\n"
+            "<i>(Bekor qilish uchun /panel bosing)</i>",
+            reply_markup=picker_kb,
         )
         await db.save_last_prompt(callback.message.chat.id, p.message_id)
+
+
+@router.message(F.chat_shared, F.chat.type == "private")
+async def on_channel_picked_button(
+    message: Message, bot: Bot, db: AnonDatabase, config: Config, state: FSMContext
+) -> None:
+    await _safe_delete(message)
+    await _clear_saved_prompt(bot, db, message.chat.id)
+    await state.clear()
+    if not await check_and_sync_owner(message.from_user, config, db, bot=bot):
+        return
+    assert message.chat_shared is not None
+    cid = message.chat_shared.chat_id
+    ch_title = "Tafakkur ananymus"
+    try:
+        ch = await bot.get_chat(cid)
+        ch_title = ch.title or ch_title
+    except Exception:
+        pass
+    await db.set_setting("publish_chat_id", str(cid))
+    await db.set_setting("publish_chat_title", ch_title)
+    ok_msg = await bot.send_message(
+        chat_id=message.chat.id,
+        text=(
+            f"✅ <b>«{html.escape(ch_title)}»</b> kanali 100% ulandi!\n"
+            f"📌 Doimiy saqlash uchun (ixtiyoriy): Railway Variables ga <code>PUBLISH_CHAT_ID={cid}</code> qo'shib qo'ysangiz, qayta yoqilganda ham uzilmaydi."
+        ),
+        reply_markup=ReplyKeyboardRemove(),
+    )
+    asyncio.create_task(_delete_later(ok_msg, delay=10.0))
 
 
 @router.message(LinkChannelSG.waiting_channel, F.chat.type == "private")
@@ -613,7 +724,7 @@ async def cb_publish_to_channel(
     if not await check_and_sync_owner(callback.from_user, config, db, bot=bot):
         await callback.answer("⛔️ Ruxsat yo'q!", show_alert=True)
         return
-    pub_chat = await db.get_setting("publish_chat_id", "")
+    pub_chat = await db.get_setting("publish_chat_id", os.getenv("PUBLISH_CHAT_ID", "").strip())
     if not pub_chat:
         await callback.answer(
             "Avval «Tafakkur ananymus» kanaliga botni Admin qiling (o'zi avtomatik ulanadi)!",
@@ -637,21 +748,21 @@ async def cb_publish_to_channel(
         f_id = row["media_file_id"]
         target = int(pub_chat)
         if m_type == "photo" and f_id:
-            await bot.send_photo(target, f_id, caption=post_text[:1024], protect_content=True)
+            await bot.send_photo(target, f_id, caption=post_text[:1024])
         elif m_type == "video" and f_id:
-            await bot.send_video(target, f_id, caption=post_text[:1024], protect_content=True)
+            await bot.send_video(target, f_id, caption=post_text[:1024])
         elif m_type == "voice" and f_id:
-            await bot.send_voice(target, f_id, caption=post_text[:1024], protect_content=True)
+            await bot.send_voice(target, f_id, caption=post_text[:1024])
         elif m_type == "video_note" and f_id:
-            await bot.send_video_note(target, f_id, protect_content=True)
-            await bot.send_message(target, post_text, disable_web_page_preview=True, protect_content=True)
+            await bot.send_video_note(target, f_id)
+            await bot.send_message(target, post_text, disable_web_page_preview=True)
         elif m_type == "document" and f_id:
-            await bot.send_document(target, f_id, caption=post_text[:1024], protect_content=True)
+            await bot.send_document(target, f_id, caption=post_text[:1024])
         elif m_type == "sticker" and f_id:
-            await bot.send_sticker(target, f_id, protect_content=True)
-            await bot.send_message(target, post_text, disable_web_page_preview=True, protect_content=True)
+            await bot.send_sticker(target, f_id)
+            await bot.send_message(target, post_text, disable_web_page_preview=True)
         else:
-            await bot.send_message(target, post_text, disable_web_page_preview=True, protect_content=True)
+            await bot.send_message(target, post_text, disable_web_page_preview=True)
 
         await db.mark_published(msg_id)
         await callback.answer("✅ Telegram kanalga qo'yildi!")
@@ -694,7 +805,7 @@ async def handle_group_secret_message(
         return
     if getattr(message, "is_automatic_forward", False):
         return
-    pub_chat = await db.get_setting("publish_chat_id", "")
+    pub_chat = await db.get_setting("publish_chat_id", os.getenv("PUBLISH_CHAT_ID", "").strip())
     if pub_chat and message.sender_chat and str(message.sender_chat.id) == pub_chat:
         return
     if message.reply_to_message and message.reply_to_message.sender_chat:
@@ -713,9 +824,13 @@ async def handle_group_secret_message(
     if not raw_txt and media_type == "text":
         return
 
+    s_name = message.from_user.full_name or ""
+    s_uname = message.from_user.username or ""
     msg_id, _ = await db.save_anon_message(
         sender_id=message.from_user.id,
         secret_text=raw_txt,
+        sender_name=s_name,
+        sender_username=s_uname,
         source_label="Guruh",
         media_type=media_type,
         media_file_id=media_fid,
@@ -726,6 +841,8 @@ async def handle_group_secret_message(
         msg_id=msg_id,
         sender_id=message.from_user.id,
         secret_text=raw_txt,
+        sender_name=s_name,
+        sender_username=s_uname,
         media_type=media_type,
         media_file_id=media_fid,
     )
@@ -756,9 +873,13 @@ async def handle_private_anonymous_message(
     if not is_own and await db.is_tag_blocked(tag):
         return
 
+    s_name = message.from_user.full_name or ""
+    s_uname = message.from_user.username or ""
     msg_id, _ = await db.save_anon_message(
         sender_id=message.from_user.id,
         secret_text=raw_txt,
+        sender_name=s_name,
+        sender_username=s_uname,
         source_label="Bot",
         media_type=media_type,
         media_file_id=media_fid,
@@ -770,6 +891,8 @@ async def handle_private_anonymous_message(
         msg_id=msg_id,
         sender_id=message.from_user.id,
         secret_text=raw_txt,
+        sender_name=s_name,
+        sender_username=s_uname,
         media_type=media_type,
         media_file_id=media_fid,
     )
@@ -843,7 +966,7 @@ async def run_turbo_webhook_server(bot: Bot, dp: Dispatcher, config: Config) -> 
     await bot.set_webhook(
         url=wh_url,
         secret_token=secret,
-        allowed_updates=["message", "callback_query", "my_chat_member"],
+        allowed_updates=["message", "callback_query", "my_chat_member", "channel_post"],
         drop_pending_updates=False,
     )
     logger.info("TURBO WEBHOOK (0.1ms instant delete) YOQILDI: %s (port=%s)", base_url, port)
@@ -927,7 +1050,7 @@ async def main() -> None:
         try:
             await dp.start_polling(
                 bot,
-                allowed_updates=["message", "callback_query", "my_chat_member"],
+                allowed_updates=["message", "callback_query", "my_chat_member", "channel_post"],
                 handle_signals=False,
             )
             break

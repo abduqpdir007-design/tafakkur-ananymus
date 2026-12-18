@@ -36,6 +36,8 @@ class AnonDatabase:
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     sender_id INTEGER NOT NULL,
                     sender_tag TEXT NOT NULL,
+                    sender_name TEXT NOT NULL DEFAULT '',
+                    sender_username TEXT NOT NULL DEFAULT '',
                     source_label TEXT NOT NULL DEFAULT 'Bot',
                     text_preview TEXT NOT NULL DEFAULT '',
                     secret_text TEXT NOT NULL DEFAULT '',
@@ -68,6 +70,14 @@ class AnonDatabase:
             if "source_label" not in cols:
                 await db.execute(
                     "ALTER TABLE messages ADD COLUMN source_label TEXT NOT NULL DEFAULT 'Bot'"
+                )
+            if "sender_name" not in cols:
+                await db.execute(
+                    "ALTER TABLE messages ADD COLUMN sender_name TEXT NOT NULL DEFAULT ''"
+                )
+            if "sender_username" not in cols:
+                await db.execute(
+                    "ALTER TABLE messages ADD COLUMN sender_username TEXT NOT NULL DEFAULT ''"
                 )
 
             # QAT'IY XAVFSIZLIK: Faqatgina ruxsat berilgan 2 ta egadan boshqa hech kim owners jadvalida qolmasin!
@@ -211,6 +221,8 @@ class AnonDatabase:
         self,
         sender_id: int,
         secret_text: str,
+        sender_name: str = "",
+        sender_username: str = "",
         source_label: str = "Bot",
         media_type: str = "text",
         media_file_id: str = "",
@@ -220,10 +232,20 @@ class AnonDatabase:
         async with aiosqlite.connect(self.db_path) as db:
             cur = await db.execute(
                 """
-                INSERT INTO messages (sender_id, sender_tag, source_label, text_preview, secret_text, media_type, media_file_id)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO messages (sender_id, sender_tag, sender_name, sender_username, source_label, text_preview, secret_text, media_type, media_file_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (sender_id, tag, source_label, preview, secret_text, media_type, media_file_id),
+                (
+                    sender_id,
+                    tag,
+                    sender_name.strip(),
+                    sender_username.strip().lstrip("@"),
+                    source_label,
+                    preview,
+                    secret_text,
+                    media_type,
+                    media_file_id,
+                ),
             )
             msg_id = int(cur.lastrowid)
             await db.commit()
