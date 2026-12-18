@@ -6,4 +6,6 @@ RUN pip install --no-cache-dir -U pip -r requirements.txt
 
 COPY . .
 
+EXPOSE 8080
+
 CMD ["python", "-u", "main.py"]

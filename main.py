@@ -45,8 +45,16 @@ from database import AnonDatabase, hash_sender
 logger = logging.getLogger("tafakkur_anon")
 router = Router(name="tafakkur")
 
-# Webhook HTTP javobining o'zidayoq (0.1 ms da) o'chirilgan xabarlarni ikkinchi marta o'chirmaslik uchun kesh
+# Webhook HTTP 200 javobining o'zidayoq (0.1 ms) o'chirilgan xabarlar keshi
 _INSTANT_DELETED: deque[tuple[int, int]] = deque(maxlen=512)
+# Ichida kamida 1 ta doimiy sarlavha xabari bor chatlar (0 xabar qolib Telegram chatdan otib yubormasligi uchun!)
+_ANCHORED_CHATS: set[int] = set()
+
+WELCOME_USER_TEXT = (
+    "🕵️‍♂️ <b>Tafakkur ananymus</b>\n\n"
+    "✍️ Xabaringizni pastga yozib yuboring:"
+)
+WELCOME_OWNER_ANCHOR = "👑 <b>Tafakkur ananymus</b> — Boshqaruv: /panel"
 
 
 class LinkChannelSG(StatesGroup):
@@ -81,7 +89,16 @@ async def _safe_delete(message: Message | None) -> bool:
         return False
 
 
-async def _delete_later(message: Message | None, delay: float = 2.5) -> None:
+async def _safe_delete_by_id(bot: Bot, chat_id: int, message_id: int | None) -> None:
+    if not message_id:
+        return
+    try:
+        await bot.delete_message(chat_id=chat_id, message_id=message_id)
+    except Exception:
+        pass
+
+
+async def _delete_later(message: Message | None, delay: float = 3.0) -> None:
     if not message:
         return
     await asyncio.sleep(delay)
@@ -94,17 +111,38 @@ async def _delete_later(message: Message | None, delay: float = 2.5) -> None:
 async def _clear_saved_prompt(bot: Bot, db: AnonDatabase, chat_id: int) -> None:
     old_mid = await db.pop_last_prompt(chat_id)
     if old_mid:
-        try:
-            await bot.delete_message(chat_id=chat_id, message_id=old_mid)
-        except Exception:
-            pass
+        await _safe_delete_by_id(bot, chat_id, old_mid)
+
+
+async def _ensure_chat_anchored(
+    bot: Bot, db: AnonDatabase, chat_id: int, is_own: bool, force_refresh: bool = False
+) -> int | None:
+    """
+    MUHIM HIMOYA: Telegram mobil ilovalarida chat ichida 0 ta xabar qolsa,
+    Telegram chatni bo'sh deb o'ylab foydalanuvchini chatdan chiqarib yuboradi («otvorvoti»)
+    yoki klaviaturani yopib yana «START» tugmasini chiqarib qo'yadi («yoza olmayapman»).
+    Shu funksiya AVVAL yangi tayanch (anchor) xabarni yuboradi (1 -> 2 xabar),
+    va FAQAT SHUNDAN KEYIN eski xabarni o'chiradi (2 -> 1 xabar). Chat hech qachon 0 bo'lmaydi!
+    """
+    old_anchor = await db.get_anchor_message_id(chat_id)
+    if old_anchor and not force_refresh and chat_id in _ANCHORED_CHATS:
+        return old_anchor
+
+    text = WELCOME_OWNER_ANCHOR if is_own else WELCOME_USER_TEXT
+    try:
+        sent = await bot.send_message(chat_id=chat_id, text=text)
+        await db.set_anchor_message_id(chat_id, sent.message_id)
+        _ANCHORED_CHATS.add(chat_id)
+        if old_anchor and old_anchor != sent.message_id:
+            await _safe_delete_by_id(bot, chat_id, old_anchor)
+        return sent.message_id
+    except Exception as exc:
+        logger.debug("Anchor xabar yuborish xatosi (%s): %s", chat_id, exc)
+        return old_anchor
 
 
 async def _keep_telegram_connection_hot(bot: Bot) -> None:
-    """
-    Telegram API (Amsterdam) bilan ikkinchi TLS 1.3 ulanishni doim issiq (keep-alive) ushlab turadi.
-    Shunda uzoq tanaffusdan keyin yozilganda ham yangi SSL ulanishga 800ms vaqt ketmaydi — 0ms da uchadi!
-    """
+    """Telegram API bilan TLS 1.3 ulanishni 24/7 issiq (keep-alive) ushlab turadi."""
     while True:
         try:
             await bot.get_me()
@@ -114,7 +152,6 @@ async def _keep_telegram_connection_hot(bot: Bot) -> None:
 
 
 async def _apply_owner_menu_scope(bot: Bot, owner_id: int) -> None:
-    """Faqatgina siz va @Muso_Mirhamidov da /panel menyu tugmasi ko'rinadi."""
     if owner_id <= 0:
         return
     try:
@@ -131,7 +168,6 @@ async def _apply_owner_menu_scope(bot: Bot, owner_id: int) -> None:
 
 
 async def _clear_regular_user_menu(bot: Bot, chat_id: int) -> None:
-    """Oddiy foydalanuvchida hech qanday menyu va tugma chiqmaydi."""
     try:
         await bot.delete_my_commands(scope=BotCommandScopeChat(chat_id=chat_id))
         await bot.set_chat_menu_button(
@@ -155,7 +191,6 @@ def is_strict_owner(user: User | None, config: Config) -> bool:
 
 
 def owner_single_publish_keyboard(msg_id: int, published: bool = False) -> InlineKeyboardMarkup:
-    """Kelgan anonim xabar ostida FAQAT BITTA tugma turadi: Telegram kanalga qo'yish."""
     label = "✅ Kanalga qo'yildi" if published else "📢 Telegram kanalga qo'yish"
     return InlineKeyboardMarkup(
         inline_keyboard=[
@@ -190,9 +225,13 @@ def owner_panel_keyboard(channel_id: str) -> InlineKeyboardMarkup:
     )
 
 
-def _format_clean_message(msg_id: int, secret_text: str) -> str:
-    """Kanal uchun: faqat nechanchi raqamligi (#1, #2, #3...) va nima so'zligi (ismi ko'rinmaydi)."""
-    body = html.escape(secret_text.strip()) if secret_text and secret_text.strip() else ""
+def _format_clean_message(msg_id: int, secret_text: str, is_caption: bool = False) -> str:
+    """Kanal uchun: faqat #1, #2, #3... va nima so'zligi (yuboruvchi ismi kanalda ko'rinmaydi). HTML xavfsiz kesiladi!"""
+    raw = (secret_text or "").strip()
+    limit = 920 if is_caption else 3900
+    if len(raw) > limit:
+        raw = raw[:limit] + "..."
+    body = html.escape(raw)
     if body:
         return f"<b>#{msg_id}</b>\n{body}"
     return f"<b>#{msg_id}</b>"
@@ -204,17 +243,25 @@ def _format_owner_message(
     sender_id: int = 0,
     sender_name: str = "",
     sender_username: str = "",
+    is_caption: bool = False,
 ) -> str:
-    """Siz va @Muso_Mirhamidov uchun: raqami, yuborgan odamning ismi va yozgan so'zi."""
-    disp_name = html.escape((sender_name or "Foydalanuvchi").strip())
+    """Siz va @Muso_Mirhamidov uchun: raqami, yuborgan odamning ismi va yozgan so'zi. HTML xavfsiz kesiladi!"""
+    raw_name = (sender_name or "Foydalanuvchi").strip()[:80]
+    disp_name = html.escape(raw_name)
     if sender_id > 0:
         who = f"<a href='tg://user?id={sender_id}'>{disp_name}</a>"
     else:
         who = disp_name
-    clean_u = (sender_username or "").strip().lstrip("@")
+    clean_u = (sender_username or "").strip().lstrip("@")[:40]
     if clean_u:
         who += f" (@{html.escape(clean_u)})"
-    body = html.escape(secret_text.strip()) if secret_text and secret_text.strip() else ""
+
+    raw_body = (secret_text or "").strip()
+    limit = 820 if is_caption else 3800
+    if len(raw_body) > limit:
+        raw_body = raw_body[:limit] + "..."
+    body = html.escape(raw_body)
+
     if body:
         return f"<b>#{msg_id}</b> — 👤 {who}\n{body}"
     return f"<b>#{msg_id}</b> — 👤 {who}"
@@ -232,63 +279,38 @@ async def send_single_anon_to_owner(
     media_file_id: str = "",
     published: bool = False,
 ) -> bool:
+    is_cap = media_type in {"photo", "video", "voice", "document", "audio", "animation"}
     formatted = _format_owner_message(
         msg_id=msg_id,
         secret_text=secret_text,
         sender_id=sender_id,
         sender_name=sender_name,
         sender_username=sender_username,
+        is_caption=is_cap,
     )
     kb = owner_single_publish_keyboard(msg_id, published=published)
     try:
         if media_type == "photo" and media_file_id:
-            await bot.send_photo(
-                chat_id=owner_id,
-                photo=media_file_id,
-                caption=formatted[:1024],
-                reply_markup=kb,
-            )
+            await bot.send_photo(chat_id=owner_id, photo=media_file_id, caption=formatted, reply_markup=kb)
         elif media_type == "video" and media_file_id:
-            await bot.send_video(
-                chat_id=owner_id,
-                video=media_file_id,
-                caption=formatted[:1024],
-                reply_markup=kb,
-            )
+            await bot.send_video(chat_id=owner_id, video=media_file_id, caption=formatted, reply_markup=kb)
         elif media_type == "voice" and media_file_id:
-            await bot.send_voice(
-                chat_id=owner_id,
-                voice=media_file_id,
-                caption=formatted[:1024],
-                reply_markup=kb,
-            )
+            await bot.send_voice(chat_id=owner_id, voice=media_file_id, caption=formatted, reply_markup=kb)
+        elif media_type == "audio" and media_file_id:
+            await bot.send_audio(chat_id=owner_id, audio=media_file_id, caption=formatted, reply_markup=kb)
+        elif media_type == "animation" and media_file_id:
+            await bot.send_animation(chat_id=owner_id, animation=media_file_id, caption=formatted, reply_markup=kb)
         elif media_type == "video_note" and media_file_id:
             await bot.send_video_note(chat_id=owner_id, video_note=media_file_id)
-            await bot.send_message(
-                chat_id=owner_id,
-                text=formatted,
-                reply_markup=kb,
-            )
+            await bot.send_message(chat_id=owner_id, text=formatted, reply_markup=kb)
         elif media_type == "document" and media_file_id:
-            await bot.send_document(
-                chat_id=owner_id,
-                document=media_file_id,
-                caption=formatted[:1024],
-                reply_markup=kb,
-            )
+            await bot.send_document(chat_id=owner_id, document=media_file_id, caption=formatted, reply_markup=kb)
         elif media_type == "sticker" and media_file_id:
             await bot.send_sticker(chat_id=owner_id, sticker=media_file_id)
-            await bot.send_message(
-                chat_id=owner_id,
-                text=formatted,
-                reply_markup=kb,
-            )
+            await bot.send_message(chat_id=owner_id, text=formatted, reply_markup=kb)
         else:
-            await bot.send_message(
-                chat_id=owner_id,
-                text=formatted,
-                reply_markup=kb,
-            )
+            await bot.send_message(chat_id=owner_id, text=formatted, reply_markup=kb)
+        _ANCHORED_CHATS.add(owner_id)
         return True
     except Exception as exc:
         logger.warning("Owner (%s) lichkasiga yuborish xatosi: %s", owner_id, exc)
@@ -371,7 +393,12 @@ async def _render_owner_panel_text(bot: Bot, db: AnonDatabase, config: Config) -
     me = await bot.get_me()
     uname = me.username or "tafakkurananymos_bot"
     stats = await db.get_stats()
-    ch_title = await db.get_setting("publish_chat_title", "Hali ulanmagan (botni kanalga Admin qiling)")
+    env_ch = os.getenv("PUBLISH_CHAT_ID", "").strip()
+    ch_id = await db.get_setting("publish_chat_id", env_ch)
+    ch_title = await db.get_setting(
+        "publish_chat_title",
+        f"Ulangan ({ch_id})" if ch_id else "Hali ulanmagan (pastdagi tugmadan ulang)",
+    )
     owners = await db.get_owners_summary(config.owner_usernames)
     mode_lbl = "⚡️ Turbo Webhook (0.1ms)" if get_webhook_base_url() else "🔄 Issiq Polling"
 
@@ -379,7 +406,7 @@ async def _render_owner_panel_text(bot: Bot, db: AnonDatabase, config: Config) -
     for o in owners:
         u_disp = f"@{html.escape(o['username'])}" if o["username"] else f"ID: <code>{o['user_id']}</code>"
         if o["user_id"] > 0:
-            owner_lines.append(f"  ✅ {u_disp} — <b>ulangan</b>")
+            owner_lines.append(f"  ✅ {u_disp} (ID: <code>{o['user_id']}</code>) — <b>ulangan</b>")
         else:
             owner_lines.append(f"  ⏳ {u_disp} — <i>1 marta /start bosishi kutilmoqda</i>")
 
@@ -388,7 +415,7 @@ async def _render_owner_panel_text(bot: Bot, db: AnonDatabase, config: Config) -
         f"👑 <b>{html.escape(me.first_name)} — Boshqaruv Paneli</b>\n\n"
         "🔒 <b>Egalar (faqat 2 kishi):</b>\n"
         f"{owners_block}\n\n"
-        f"🚀 <b>O'chirish tezligi:</b> <b>{mode_lbl}</b>\n"
+        f"🚀 <b>Rejim:</b> <b>{mode_lbl}</b>\n"
         f"🔗 <b>Bot havolasi:</b> <code>https://t.me/{uname}</code>\n"
         f"📢 <b>Ulangan kanal:</b> <b>{html.escape(ch_title)}</b>\n"
         f"📨 <b>Xabarlar:</b> <b>#{stats['total']}</b> gacha | Kanalga qo'yilgan: <b>{stats['published']} ta</b>"
@@ -425,7 +452,6 @@ async def on_bot_added_as_admin(
             await db.set_setting("publish_chat_title", event.chat.title or "Tafakkur ananymus")
 
 
-# ==================== KANALDA POST YOZILSA HAM AVTOMATIK TANIB OLISH ====================
 @router.channel_post()
 async def on_any_channel_post(message: Message, bot: Bot, db: AnonDatabase) -> None:
     ch_title = message.chat.title or "Tafakkur ananymus"
@@ -447,7 +473,7 @@ async def on_any_channel_post(message: Message, bot: Bot, db: AnonDatabase) -> N
         await _safe_delete(message)
 
 
-# ==================== 1. /START VA FAQAT 2 EGAGA KO'RINADIGAN /PANEL ====================
+# ==================== 1. /START (0-XABAR OTIB YUBORISH XATOSI 100% TUZATILGAN!) ====================
 @router.message(CommandStart(), F.chat.type == "private")
 async def cmd_start_private(
     message: Message,
@@ -456,44 +482,84 @@ async def cmd_start_private(
     config: Config,
     state: FSMContext,
 ) -> None:
-    await _safe_delete(message)
     await state.clear()
     await _clear_saved_prompt(bot, db, message.chat.id)
 
     is_own = await check_and_sync_owner(message.from_user, config, db, bot=bot)
     if is_own and message.from_user:
         await _apply_owner_menu_scope(bot, message.from_user.id)
-    elif message.from_user:
+        old_anchor = await db.get_anchor_message_id(message.chat.id)
+        ch_id = await db.get_setting("publish_chat_id", os.getenv("PUBLISH_CHAT_ID", "").strip())
+        txt = await _render_owner_panel_text(bot, db, config)
+        # 1) AVVAL javob yuboramiz (chatda xabarlar soni 1 -> 2 bo'ladi, hech qachon 0 ga tushmaydi!)
+        panel_msg = await bot.send_message(
+            chat_id=message.chat.id,
+            text=txt,
+            reply_markup=owner_panel_keyboard(ch_id),
+        )
+        await db.set_anchor_message_id(message.chat.id, panel_msg.message_id)
+        _ANCHORED_CHATS.add(message.chat.id)
+        # 2) FAQAT SHUNDAN KEYIN /start va eski sarlavhani tozalaymiz!
+        await _safe_delete(message)
+        if old_anchor and old_anchor != panel_msg.message_id:
+            await _safe_delete_by_id(bot, message.chat.id, old_anchor)
+        return
+
+    if message.from_user:
         await _clear_regular_user_menu(bot, message.from_user.id)
+
+    # 1) Oddiy foydalanuvchi uchun ham AVVAL doimiy xush kelibsiz xabarini yuboramiz (chatdan otib yubormasligi va klaviatura ochilishi uchun!)
+    await _ensure_chat_anchored(bot, db, message.chat.id, is_own=False, force_refresh=True)
+    # 2) FAQAT SHUNDAN KEYIN foydalanuvchining /start xabarini o'chiramiz!
+    await _safe_delete(message)
 
 
 @router.message(Command("panel", "admin"), F.chat.type == "private")
 async def cmd_owner_panel(
     message: Message, bot: Bot, db: AnonDatabase, config: Config, state: FSMContext
 ) -> None:
-    await _safe_delete(message)
     await state.clear()
+    await _clear_saved_prompt(bot, db, message.chat.id)
     if not await check_and_sync_owner(message.from_user, config, db, bot=bot):
         if message.from_user:
             await _clear_regular_user_menu(bot, message.from_user.id)
+            await _ensure_chat_anchored(bot, db, message.chat.id, is_own=False)
+        await _safe_delete(message)
         return
+
     if message.from_user:
         await _apply_owner_menu_scope(bot, message.from_user.id)
-    ch_id = await db.get_setting("publish_chat_id", "")
+    old_anchor = await db.get_anchor_message_id(message.chat.id)
+    ch_id = await db.get_setting("publish_chat_id", os.getenv("PUBLISH_CHAT_ID", "").strip())
     txt = await _render_owner_panel_text(bot, db, config)
-    await bot.send_message(
+    panel_msg = await bot.send_message(
         chat_id=message.chat.id,
         text=txt,
         reply_markup=owner_panel_keyboard(ch_id),
     )
+    await db.set_anchor_message_id(message.chat.id, panel_msg.message_id)
+    _ANCHORED_CHATS.add(message.chat.id)
+    await _safe_delete(message)
+    if old_anchor and old_anchor != panel_msg.message_id:
+        await _safe_delete_by_id(bot, message.chat.id, old_anchor)
 
 
 @router.callback_query(F.data == "own:del_msg")
-async def cb_delete_this_message(callback: CallbackQuery) -> None:
+async def cb_delete_this_message(callback: CallbackQuery, db: AnonDatabase) -> None:
     await callback.answer()
+    if not callback.message:
+        return
+    chat_id = callback.message.chat.id
+    anchor_mid = await db.get_anchor_message_id(chat_id)
+    # Agar yashirilayotgan panel chatdagi yagona tayanch xabar bo'lsa, 0 xabar qolib klaviatura qulflanmasligi uchun 1 qatorga qisqartiramiz!
+    if anchor_mid == callback.message.message_id:
+        try:
+            await callback.message.edit_text(WELCOME_OWNER_ANCHOR, reply_markup=None)
+            return
+        except Exception:
+            pass
     try:
-        if callback.message:
-            await callback.message.delete()
+        await callback.message.delete()
     except Exception:
         pass
 
@@ -521,6 +587,7 @@ async def cb_owner_set_bot_name(
     await state.set_state(BotProfileSG.waiting_bot_name)
     await callback.answer()
     if callback.message:
+        await _clear_saved_prompt(bot, db, callback.message.chat.id)
         p = await callback.message.answer(
             "✏️ <b>Botning yangi nomini yozing:</b>\n<i>(Bekor qilish uchun /panel bosing)</i>"
         )
@@ -531,6 +598,7 @@ async def cb_owner_set_bot_name(
 async def step_save_bot_name(
     message: Message, bot: Bot, db: AnonDatabase, config: Config, state: FSMContext
 ) -> None:
+    await _ensure_chat_anchored(bot, db, message.chat.id, is_own=True)
     await _safe_delete(message)
     await _clear_saved_prompt(bot, db, message.chat.id)
     if not await check_and_sync_owner(message.from_user, config, db, bot=bot):
@@ -565,6 +633,7 @@ async def cb_owner_set_bot_photo(
     await state.set_state(BotProfileSG.waiting_bot_photo)
     await callback.answer()
     if callback.message:
+        await _clear_saved_prompt(bot, db, callback.message.chat.id)
         p = await callback.message.answer(
             "🖼 <b>Bot uchun yangi rasmni yuboring:</b>\n<i>(Bekor qilish uchun /panel bosing)</i>"
         )
@@ -575,12 +644,15 @@ async def cb_owner_set_bot_photo(
 async def step_save_bot_photo(
     message: Message, bot: Bot, db: AnonDatabase, config: Config, state: FSMContext
 ) -> None:
-    await _safe_delete(message)
-    await _clear_saved_prompt(bot, db, message.chat.id)
+    await _ensure_chat_anchored(bot, db, message.chat.id, is_own=True)
     if not await check_and_sync_owner(message.from_user, config, db, bot=bot):
+        await _safe_delete(message)
+        await _clear_saved_prompt(bot, db, message.chat.id)
         await state.clear()
         return
     if not message.photo:
+        await _safe_delete(message)
+        await _clear_saved_prompt(bot, db, message.chat.id)
         await state.clear()
         return
     await state.clear()
@@ -588,6 +660,8 @@ async def step_save_bot_photo(
         buf = io.BytesIO()
         await bot.download(message.photo[-1], destination=buf)
         img_bytes = buf.getvalue()
+        await _safe_delete(message)
+        await _clear_saved_prompt(bot, db, message.chat.id)
         await bot.set_my_profile_photo(
             photo=InputProfilePhotoStatic(
                 photo=BufferedInputFile(img_bytes, filename="bot_avatar.jpg")
@@ -599,6 +673,8 @@ async def step_save_bot_photo(
         )
         asyncio.create_task(_delete_later(ok, delay=3.0))
     except Exception as exc:
+        await _safe_delete(message)
+        await _clear_saved_prompt(bot, db, message.chat.id)
         err = await bot.send_message(
             chat_id=message.chat.id,
             text=f"❌ Xatolik: {html.escape(str(exc))}",
@@ -606,7 +682,7 @@ async def step_save_bot_photo(
         asyncio.create_task(_delete_later(err, delay=4.0))
 
 
-# ==================== KANALNI QO'LDA ULASH (/panel ichidan) ====================
+# ==================== KANALNI QO'LDA / TUGMA ORQALI ULASH ====================
 @router.callback_query(F.data == "own:set_ch")
 async def cb_owner_set_channel(
     callback: CallbackQuery, bot: Bot, db: AnonDatabase, config: Config, state: FSMContext
@@ -617,6 +693,7 @@ async def cb_owner_set_channel(
     await state.set_state(LinkChannelSG.waiting_channel)
     await callback.answer()
     if callback.message:
+        await _clear_saved_prompt(bot, db, callback.message.chat.id)
         picker_kb = ReplyKeyboardMarkup(
             keyboard=[
                 [
@@ -645,10 +722,10 @@ async def cb_owner_set_channel(
 async def on_channel_picked_button(
     message: Message, bot: Bot, db: AnonDatabase, config: Config, state: FSMContext
 ) -> None:
-    await _safe_delete(message)
-    await _clear_saved_prompt(bot, db, message.chat.id)
+    await _ensure_chat_anchored(bot, db, message.chat.id, is_own=True)
     await state.clear()
     if not await check_and_sync_owner(message.from_user, config, db, bot=bot):
+        await _safe_delete(message)
         return
     assert message.chat_shared is not None
     cid = message.chat_shared.chat_id
@@ -660,6 +737,8 @@ async def on_channel_picked_button(
         pass
     await db.set_setting("publish_chat_id", str(cid))
     await db.set_setting("publish_chat_title", ch_title)
+    await _safe_delete(message)
+    await _clear_saved_prompt(bot, db, message.chat.id)
     ok_msg = await bot.send_message(
         chat_id=message.chat.id,
         text=(
@@ -675,8 +754,9 @@ async def on_channel_picked_button(
 async def step_save_publish_channel(
     message: Message, bot: Bot, db: AnonDatabase, config: Config, state: FSMContext
 ) -> None:
-    await _safe_delete(message)
+    await _ensure_chat_anchored(bot, db, message.chat.id, is_own=True)
     if not await check_and_sync_owner(message.from_user, config, db, bot=bot):
+        await _safe_delete(message)
         await state.clear()
         return
     chat_id = None
@@ -695,13 +775,16 @@ async def step_save_publish_channel(
             chat_id = ch.id
             chat_title = ch.title or raw
         except Exception as exc:
+            await _safe_delete(message)
             err = await bot.send_message(
                 chat_id=message.chat.id,
                 text=f"❌ Kanal topilmadi (bot Admin ekanini tekshiring): {html.escape(str(exc))}",
+                reply_markup=ReplyKeyboardRemove(),
             )
             asyncio.create_task(_delete_later(err, delay=4.0))
             return
 
+    await _safe_delete(message)
     await _clear_saved_prompt(bot, db, message.chat.id)
     if not chat_id:
         return
@@ -712,11 +795,12 @@ async def step_save_publish_channel(
     ok_msg = await bot.send_message(
         chat_id=message.chat.id,
         text=f"✅ <b>{html.escape(chat_title)}</b> kanali ulandi!",
+        reply_markup=ReplyKeyboardRemove(),
     )
     asyncio.create_task(_delete_later(ok_msg, delay=3.0))
 
 
-# ==================== 2. TELEGRAM KANALGA QO'YISH (SKRINSHOT HIMOYASI + ПРОКОММЕНТИРОВАТЬ!) ====================
+# ==================== 2. TELEGRAM KANALGA QO'YISH (ПРОКОММЕНТИРОВАТЬ BILAN!) ====================
 @router.callback_query(F.data.startswith("pub:"))
 async def cb_publish_to_channel(
     callback: CallbackQuery, bot: Bot, db: AnonDatabase, config: Config
@@ -727,7 +811,7 @@ async def cb_publish_to_channel(
     pub_chat = await db.get_setting("publish_chat_id", os.getenv("PUBLISH_CHAT_ID", "").strip())
     if not pub_chat:
         await callback.answer(
-            "Avval «Tafakkur ananymus» kanaliga botni Admin qiling (o'zi avtomatik ulanadi)!",
+            "Avval /panel bosib «📢 Tafakkur ananymus kanalini ulash» tugmasidan kanalni tanlang!",
             show_alert=True,
         )
         return
@@ -741,23 +825,28 @@ async def cb_publish_to_channel(
         await callback.answer("Allaqachon kanalga qo'yilgan!", show_alert=True)
         return
 
-    post_text = _format_clean_message(msg_id, row["secret_text"] or "")
+    m_type = row["media_type"]
+    f_id = row["media_file_id"]
+    is_cap = m_type in {"photo", "video", "voice", "document", "audio", "animation"}
+    post_text = _format_clean_message(msg_id, row["secret_text"] or "", is_caption=is_cap)
 
     try:
-        m_type = row["media_type"]
-        f_id = row["media_file_id"]
         target = int(pub_chat)
         if m_type == "photo" and f_id:
-            await bot.send_photo(target, f_id, caption=post_text[:1024])
+            await bot.send_photo(target, f_id, caption=post_text)
         elif m_type == "video" and f_id:
-            await bot.send_video(target, f_id, caption=post_text[:1024])
+            await bot.send_video(target, f_id, caption=post_text)
         elif m_type == "voice" and f_id:
-            await bot.send_voice(target, f_id, caption=post_text[:1024])
+            await bot.send_voice(target, f_id, caption=post_text)
+        elif m_type == "audio" and f_id:
+            await bot.send_audio(target, f_id, caption=post_text)
+        elif m_type == "animation" and f_id:
+            await bot.send_animation(target, f_id, caption=post_text)
         elif m_type == "video_note" and f_id:
             await bot.send_video_note(target, f_id)
             await bot.send_message(target, post_text, disable_web_page_preview=True)
         elif m_type == "document" and f_id:
-            await bot.send_document(target, f_id, caption=post_text[:1024])
+            await bot.send_document(target, f_id, caption=post_text)
         elif m_type == "sticker" and f_id:
             await bot.send_sticker(target, f_id)
             await bot.send_message(target, post_text, disable_web_page_preview=True)
@@ -786,6 +875,10 @@ def _extract_media_info(message: Message) -> tuple[str, str, str]:
         return txt, "video", message.video.file_id
     if message.voice:
         return txt, "voice", message.voice.file_id
+    if message.audio:
+        return txt, "audio", message.audio.file_id
+    if message.animation:
+        return txt, "animation", message.animation.file_id
     if message.video_note:
         return txt, "video_note", message.video_note.file_id
     if message.document:
@@ -855,12 +948,18 @@ async def handle_private_anonymous_message(
     if not message.from_user or message.from_user.is_bot:
         return
 
-    # 1-QATOR: Webhook rejimida u allaqachon 0.1ms HTTP javobining o'zida o'chib bo'lgan; Polling rejimida esa issiq TLS orqali darhol o'chadi!
+    is_own = await check_and_sync_owner(message.from_user, config, db, bot=bot)
+
+    # Agar bu chatda hali tayanch xabar bo'lmasa — AVVAL tayanch xabar yuboramiz (0 xabar qolib otib yubormasligi uchun!)
+    if message.chat.id not in _ANCHORED_CHATS:
+        await _ensure_chat_anchored(bot, db, message.chat.id, is_own=is_own)
+
+    # Endi foydalanuvchi yozgan xabarni o'chiramiz (agar Webhook allaqachon 0.1ms da o'chirgan bo'lsa — o'tkazib yuboradi)
     await _safe_delete(message)
 
     raw_txt, media_type, media_fid = _extract_media_info(message)
-    is_own = await check_and_sync_owner(message.from_user, config, db, bot=bot)
-    await _clear_saved_prompt(bot, db, message.chat.id)
+    if is_own:
+        await _clear_saved_prompt(bot, db, message.chat.id)
 
     if not is_own and raw_txt.startswith("/"):
         await _clear_regular_user_menu(bot, message.from_user.id)
@@ -898,7 +997,42 @@ async def handle_private_anonymous_message(
     )
 
 
-# ==================== 4. 0.1 ms TURBO WEBHOOK ENGINE (HTTP 200 JAVOBIDA DARHOL O'CHIRISH!) ====================
+# ==================== 4. 0.1 ms TURBO WEBHOOK ENGINE (XAVFSIZ ANCHOR HIMOYASI BILAN!) ====================
+def _can_instant_delete_in_webhook(msg: dict) -> tuple[int, int] | None:
+    """
+    Faqatgina:
+    1) Guruhda /anon buyrug'i yozilganda, YOKI
+    2) Lichkada chat allaqachon tayanch (anchor) xabarga ega bo'lganda VA xabar /start, /panel, /admin yoki chat_shared BO'LMAGANDA
+    0.1ms webhook HTTP javobining o'zidayoq deleteMessage qaytaradi!
+    Aks holda avval anchor xabar qo'yilib, keyin o'chiriladi — shunda Telegram hech qachon chatdan otib yubormaydi!
+    """
+    sender = msg.get("from") or {}
+    chat = msg.get("chat") or {}
+    cid = chat.get("id")
+    mid = msg.get("message_id")
+    ctype = chat.get("type")
+    if not cid or not mid or sender.get("is_bot"):
+        return None
+
+    cid_int = int(cid)
+    mid_int = int(mid)
+    txt_low = (msg.get("text") or msg.get("caption") or "").strip().lower()
+
+    if ctype == "private":
+        if "chat_shared" in msg or "users_shared" in msg:
+            return None
+        if txt_low.startswith(("/start", "/panel", "/admin")):
+            return None
+        if cid_int not in _ANCHORED_CHATS:
+            return None
+        return cid_int, mid_int
+
+    if ctype in {"group", "supergroup"} and txt_low.startswith("/anon"):
+        return cid_int, mid_int
+
+    return None
+
+
 async def run_turbo_webhook_server(bot: Bot, dp: Dispatcher, config: Config) -> None:
     base_url = get_webhook_base_url()
     secret = hashlib.sha256(f"wh_{config.bot_token}".encode("utf-8")).hexdigest()[:28]
@@ -917,32 +1051,18 @@ async def run_turbo_webhook_server(bot: Bot, dp: Dispatcher, config: Config) -> 
             return web.Response(status=403)
         raw_data = await request.json()
 
-        # Xabarni bazaga yozishni orqa fonga qo'yib, SHU HTTP JAVOBNING O'ZIDAYOQ (0.1 ms!) Telegramga deleteMessage qaytaramiz!
         msg = raw_data.get("message")
         instant_delete_payload = None
         if isinstance(msg, dict):
-            sender = msg.get("from") or {}
-            chat = msg.get("chat") or {}
-            cid = chat.get("id")
-            mid = msg.get("message_id")
-            ctype = chat.get("type")
-            if cid and mid and not sender.get("is_bot"):
-                if ctype == "private":
-                    _INSTANT_DELETED.append((int(cid), int(mid)))
-                    instant_delete_payload = {
-                        "method": "deleteMessage",
-                        "chat_id": cid,
-                        "message_id": mid,
-                    }
-                elif ctype in {"group", "supergroup"}:
-                    txt = (msg.get("text") or msg.get("caption") or "").strip().lower()
-                    if txt.startswith("/anon"):
-                        _INSTANT_DELETED.append((int(cid), int(mid)))
-                        instant_delete_payload = {
-                            "method": "deleteMessage",
-                            "chat_id": cid,
-                            "message_id": mid,
-                        }
+            target_pair = _can_instant_delete_in_webhook(msg)
+            if target_pair is not None:
+                cid_int, mid_int = target_pair
+                _INSTANT_DELETED.append((cid_int, mid_int))
+                instant_delete_payload = {
+                    "method": "deleteMessage",
+                    "chat_id": cid_int,
+                    "message_id": mid_int,
+                }
 
         asyncio.create_task(_process_bg(raw_data))
 
@@ -955,6 +1075,7 @@ async def run_turbo_webhook_server(bot: Bot, dp: Dispatcher, config: Config) -> 
 
     app = web.Application()
     app.router.add_get("/", handle_health)
+    app.router.add_get("/health", handle_health)
     app.router.add_post(wh_path, handle_webhook)
 
     runner = web.AppRunner(app)
@@ -969,9 +1090,8 @@ async def run_turbo_webhook_server(bot: Bot, dp: Dispatcher, config: Config) -> 
         allowed_updates=["message", "callback_query", "my_chat_member", "channel_post"],
         drop_pending_updates=False,
     )
-    logger.info("TURBO WEBHOOK (0.1ms instant delete) YOQILDI: %s (port=%s)", base_url, port)
+    logger.info("TURBO WEBHOOK v6 (Safe-Anchor + 0.1ms delete) YOQILDI: %s (port=%s)", base_url, port)
 
-    # Serverni abadiy ushlab turamiz
     while True:
         await asyncio.sleep(3600)
 
@@ -988,6 +1108,7 @@ async def main() -> None:
         seed_owner_ids=config.owner_ids,
         seed_usernames=config.owner_usernames,
     )
+    _ANCHORED_CHATS.update(await db.get_all_anchored_chats())
 
     bot = Bot(
         token=config.bot_token,
@@ -998,10 +1119,8 @@ async def main() -> None:
     dp["db"] = db
     dp.include_router(router)
 
-    # TLS ulanishni 24/7 issiq ushlab turuvchi fon vazifasi (800ms SSL kechikishni yo'q qiladi!)
     asyncio.create_task(_keep_telegram_connection_hot(bot))
 
-    # Oddiy foydalanuvchilar uchun barcha tugma va buyruqlarni o'chiramiz
     for scope in (
         BotCommandScopeDefault(),
         BotCommandScopeAllPrivateChats(),
@@ -1016,7 +1135,6 @@ async def main() -> None:
     except Exception:
         pass
 
-    # Faqat siz va @Muso_Mirhamidov uchun /panel menyusini yoqamiz
     for oid in await db.get_all_owner_ids():
         await _apply_owner_menu_scope(bot, oid)
 
@@ -1037,13 +1155,12 @@ async def main() -> None:
     except Exception as exc:
         logger.debug("Profil tavsifini o'rnatish o'tkazildi: %s", exc)
 
-    # Agar Railway da Public Domain yoqilgan bo'lsa — Polling o'rniga 5x tezroq 0.1ms TURBO WEBHOOK ishga tushadi!
     if get_webhook_base_url():
-        logger.info("Tafakkur Anonymous Turbo v5 (Webhook) ishga tushdi: @%s", uname)
+        logger.info("Tafakkur Anonymous v6 (Safe-Webhook) ishga tushdi: @%s", uname)
         await run_turbo_webhook_server(bot, dp, config)
         return
 
-    logger.info("Tafakkur Anonymous Turbo v5 (Hot-Polling) ishga tushdi: @%s", uname)
+    logger.info("Tafakkur Anonymous v6 (Hot-Polling) ishga tushdi: @%s", uname)
     await bot.delete_webhook(drop_pending_updates=False)
 
     while True:

@@ -13,11 +13,16 @@ class AnonDatabase:
     def __init__(self, db_path: Path):
         self.db_path = db_path
 
+    def _connect(self) -> aiosqlite.Connection:
+        return aiosqlite.connect(self.db_path, timeout=20.0)
+
     async def init(self, seed_owner_ids: list[int] | None = None, seed_usernames: list[str] | None = None) -> None:
         allowed_ids = [uid for uid in (seed_owner_ids or []) if uid > 0]
         allowed_unames = [u.strip().lstrip("@").lower() for u in (seed_usernames or []) if u.strip()]
 
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._connect() as db:
+            await db.execute("PRAGMA journal_mode=WAL;")
+            await db.execute("PRAGMA synchronous=NORMAL;")
             await db.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS settings (
@@ -63,6 +68,11 @@ class AnonDatabase:
                     chat_id INTEGER PRIMARY KEY,
                     message_id INTEGER NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS anchor_messages (
+                    chat_id INTEGER PRIMARY KEY,
+                    message_id INTEGER NOT NULL
+                );
                 """
             )
             cur = await db.execute("PRAGMA table_info(messages)")
@@ -80,7 +90,7 @@ class AnonDatabase:
                     "ALTER TABLE messages ADD COLUMN sender_username TEXT NOT NULL DEFAULT ''"
                 )
 
-            # QAT'IY XAVFSIZLIK: Faqatgina ruxsat berilgan 2 ta egadan boshqa hech kim owners jadvalida qolmasin!
+            # Qat'iy himoya: faqat ruxsat berilgan 2 ta egadan boshqa hech kim owners jadvalida qolmaydi
             cur_o = await db.execute("SELECT user_id, username FROM owners")
             for uid, uname in await cur_o.fetchall():
                 u_low = (uname or "").strip().lstrip("@").lower()
@@ -95,22 +105,44 @@ class AnonDatabase:
             await db.commit()
 
     async def get_setting(self, key: str, default: str = "") -> str:
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._connect() as db:
             cur = await db.execute("SELECT value FROM settings WHERE key = ?", (key,))
             row = await cur.fetchone()
             return row[0] if row else default
 
     async def set_setting(self, key: str, value: str) -> None:
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._connect() as db:
             await db.execute(
                 "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
                 (key, value),
             )
             await db.commit()
 
+    async def get_anchor_message_id(self, chat_id: int) -> int | None:
+        async with self._connect() as db:
+            cur = await db.execute(
+                "SELECT message_id FROM anchor_messages WHERE chat_id = ?",
+                (chat_id,),
+            )
+            row = await cur.fetchone()
+            return int(row[0]) if row else None
+
+    async def set_anchor_message_id(self, chat_id: int, message_id: int) -> None:
+        async with self._connect() as db:
+            await db.execute(
+                "INSERT OR REPLACE INTO anchor_messages (chat_id, message_id) VALUES (?, ?)",
+                (chat_id, message_id),
+            )
+            await db.commit()
+
+    async def get_all_anchored_chats(self) -> set[int]:
+        async with self._connect() as db:
+            cur = await db.execute("SELECT chat_id FROM anchor_messages")
+            return {int(r[0]) for r in await cur.fetchall()}
+
     async def register_owner(self, user_id: int, username: str = "", full_name: str = "") -> None:
         clean_u = username.strip().lstrip("@")
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._connect() as db:
             await db.execute(
                 """
                 INSERT INTO owners (user_id, username, full_name)
@@ -124,7 +156,7 @@ class AnonDatabase:
             await db.commit()
 
     async def is_owner_id(self, user_id: int) -> bool:
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._connect() as db:
             cur = await db.execute(
                 "SELECT 1 FROM owners WHERE user_id = ? LIMIT 1",
                 (user_id,),
@@ -132,12 +164,12 @@ class AnonDatabase:
             return (await cur.fetchone()) is not None
 
     async def get_all_owner_ids(self) -> list[int]:
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._connect() as db:
             cur = await db.execute("SELECT user_id FROM owners WHERE user_id > 0 ORDER BY added_at ASC")
             return [int(r[0]) for r in await cur.fetchall()]
 
     async def get_owners_summary(self, config_usernames: list[str]) -> list[dict[str, Any]]:
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._connect() as db:
             db.row_factory = aiosqlite.Row
             cur = await db.execute("SELECT user_id, username, full_name FROM owners ORDER BY added_at ASC")
             connected = [dict(r) for r in await cur.fetchall()]
@@ -148,7 +180,7 @@ class AnonDatabase:
             return connected
 
     async def mark_delivered(self, msg_id: int, owner_id: int) -> None:
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._connect() as db:
             await db.execute(
                 "INSERT OR IGNORE INTO message_deliveries (msg_id, owner_id) VALUES (?, ?)",
                 (msg_id, owner_id),
@@ -156,7 +188,7 @@ class AnonDatabase:
             await db.commit()
 
     async def get_undelivered_messages_for_owner(self, owner_id: int, limit: int = 100) -> list[dict[str, Any]]:
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._connect() as db:
             db.row_factory = aiosqlite.Row
             cur = await db.execute(
                 """
@@ -172,7 +204,7 @@ class AnonDatabase:
             return [dict(r) for r in await cur.fetchall()]
 
     async def save_last_prompt(self, chat_id: int, message_id: int) -> None:
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._connect() as db:
             await db.execute(
                 "INSERT OR REPLACE INTO last_prompts (chat_id, message_id) VALUES (?, ?)",
                 (chat_id, message_id),
@@ -180,7 +212,7 @@ class AnonDatabase:
             await db.commit()
 
     async def pop_last_prompt(self, chat_id: int) -> int | None:
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._connect() as db:
             cur = await db.execute(
                 "SELECT message_id FROM last_prompts WHERE chat_id = ?",
                 (chat_id,),
@@ -193,7 +225,7 @@ class AnonDatabase:
             return None
 
     async def is_tag_blocked(self, sender_tag: str) -> bool:
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._connect() as db:
             cur = await db.execute(
                 "SELECT 1 FROM blocked_senders WHERE sender_tag = ? LIMIT 1",
                 (sender_tag,),
@@ -201,7 +233,7 @@ class AnonDatabase:
             return (await cur.fetchone()) is not None
 
     async def toggle_block_tag(self, sender_tag: str) -> bool:
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._connect() as db:
             cur = await db.execute(
                 "SELECT 1 FROM blocked_senders WHERE sender_tag = ?", (sender_tag,)
             )
@@ -229,7 +261,7 @@ class AnonDatabase:
     ) -> tuple[int, str]:
         tag = hash_sender(sender_id)
         preview = (secret_text or f"[{media_type}]")[:180]
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._connect() as db:
             cur = await db.execute(
                 """
                 INSERT INTO messages (sender_id, sender_tag, sender_name, sender_username, source_label, text_preview, secret_text, media_type, media_file_id)
@@ -252,19 +284,19 @@ class AnonDatabase:
             return msg_id, tag
 
     async def get_anon_message(self, msg_id: int) -> dict[str, Any] | None:
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._connect() as db:
             db.row_factory = aiosqlite.Row
             cur = await db.execute("SELECT * FROM messages WHERE id = ?", (msg_id,))
             row = await cur.fetchone()
             return dict(row) if row else None
 
     async def mark_published(self, msg_id: int) -> None:
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._connect() as db:
             await db.execute("UPDATE messages SET published = 1 WHERE id = ?", (msg_id,))
             await db.commit()
 
     async def get_stats(self) -> dict[str, int]:
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._connect() as db:
             total = (await (await db.execute("SELECT COUNT(*) FROM messages")).fetchone())[0]
             pub = (
                 await (
